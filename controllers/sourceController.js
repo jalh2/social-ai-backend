@@ -1,0 +1,144 @@
+const TrackedSource = require('../models/trackedSourceModel')
+const { upsertDefaultSources } = require('../seeds/seedSources')
+
+const cleanHandle = (value = '') => String(value).trim().replace(/^@+/, '')
+
+const slugify = (value = '') =>
+  String(value)
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || `source-${Date.now()}`
+
+const listSources = async (req, res) => {
+  const existingCount = await TrackedSource.countDocuments()
+  if (existingCount === 0) {
+    await upsertDefaultSources()
+  }
+
+  const { category, platform, q, activeOnly } = req.query
+  const filter = {}
+
+  if (category && category !== 'all') {
+    filter.category = category
+  }
+
+  if (activeOnly === 'true' || activeOnly === '1') {
+    filter.isActive = true
+  }
+
+  if (platform && ['x', 'instagram', 'facebook', 'youtube', 'domain', 'rssUrl'].includes(platform)) {
+    filter[`handles.${platform}`] = { $ne: '' }
+  }
+
+  if (q && String(q).trim()) {
+    const regex = new RegExp(String(q).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+    filter.$or = [
+      { name: regex },
+      { 'handles.x': regex },
+      { 'handles.instagram': regex },
+      { 'handles.facebook': regex },
+      { 'handles.youtube': regex },
+      { 'handles.domain': regex }
+    ]
+  }
+
+  const sources = await TrackedSource.find(filter).sort({ isCustom: -1, weight: -1, name: 1 })
+  return res.json(sources)
+}
+
+const seedSources = async (req, res) => {
+  const result = await upsertDefaultSources()
+  return res.json(result)
+}
+
+const createSource = async (req, res) => {
+  const { name, category = 'custom', handles = {}, weight = 1.1 } = req.body
+
+  const cleanedHandles = {
+    x: cleanHandle(handles.x),
+    instagram: cleanHandle(handles.instagram),
+    facebook: cleanHandle(handles.facebook),
+    youtube: String(handles.youtube || '').trim(),
+    domain: String(handles.domain || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, ''),
+    rssUrl: String(handles.rssUrl || '').trim()
+  }
+
+  const hasAnyHandle = Object.values(cleanedHandles).some(Boolean)
+  const displayName = String(name || cleanedHandles.x || cleanedHandles.instagram || cleanedHandles.youtube || cleanedHandles.facebook || '').trim()
+
+  if (!displayName || !hasAnyHandle) {
+    return res.status(400).json({ message: 'Provide a name and at least one social handle, domain, or RSS URL.' })
+  }
+
+  let slug = slugify(displayName)
+  const collision = await TrackedSource.findOne({ slug })
+  if (collision) {
+    slug = `${slug}-${Date.now().toString().slice(-4)}`
+  }
+
+  const created = await TrackedSource.create({
+    name: displayName,
+    slug,
+    category,
+    handles: cleanedHandles,
+    weight: Number(weight) || 1.1,
+    isCustom: true,
+    isActive: true
+  })
+
+  return res.status(201).json(created)
+}
+
+const updateSource = async (req, res) => {
+  const { id } = req.params
+  const source = await TrackedSource.findById(id)
+  if (!source) return res.status(404).json({ message: 'Source not found' })
+
+  if (typeof req.body.isActive === 'boolean') source.isActive = req.body.isActive
+  if (typeof req.body.name === 'string' && req.body.name.trim()) source.name = req.body.name.trim()
+  if (typeof req.body.category === 'string') source.category = req.body.category
+  if (req.body.weight !== undefined) source.weight = Number(req.body.weight) || source.weight
+
+  if (req.body.handles && typeof req.body.handles === 'object') {
+    source.handles = {
+      x: req.body.handles.x !== undefined ? cleanHandle(req.body.handles.x) : source.handles.x,
+      instagram: req.body.handles.instagram !== undefined ? cleanHandle(req.body.handles.instagram) : source.handles.instagram,
+      facebook: req.body.handles.facebook !== undefined ? cleanHandle(req.body.handles.facebook) : source.handles.facebook,
+      youtube: req.body.handles.youtube !== undefined ? String(req.body.handles.youtube).trim() : source.handles.youtube,
+      domain: req.body.handles.domain !== undefined
+        ? String(req.body.handles.domain).trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '')
+        : source.handles.domain,
+      rssUrl: req.body.handles.rssUrl !== undefined ? String(req.body.handles.rssUrl).trim() : source.handles.rssUrl
+    }
+  }
+
+  await source.save()
+  return res.json(source)
+}
+
+const deleteSource = async (req, res) => {
+  const { id } = req.params
+  const deleted = await TrackedSource.findByIdAndDelete(id)
+  if (!deleted) return res.status(404).json({ message: 'Source not found' })
+  return res.json({ deleted: true, id })
+}
+
+const bulkToggleSources = async (req, res) => {
+  const { category, isActive } = req.body
+  if (typeof isActive !== 'boolean') {
+    return res.status(400).json({ message: 'isActive boolean is required' })
+  }
+  const filter = category && category !== 'all' ? { category } : {}
+  const result = await TrackedSource.updateMany(filter, { $set: { isActive } })
+  return res.json({ modifiedCount: result.modifiedCount })
+}
+
+module.exports = {
+  listSources,
+  seedSources,
+  createSource,
+  updateSource,
+  deleteSource,
+  bulkToggleSources
+}
