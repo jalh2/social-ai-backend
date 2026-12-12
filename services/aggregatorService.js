@@ -1,9 +1,13 @@
 const { fetchRssNews } = require('../adapters/rssNewsAdapter')
-const { fetchYouTube } = require('../adapters/youtubeAdapter')
-const { fetchXTwitter } = require('../adapters/xTwitterAdapter')
-const { fetchMetaPlatform } = require('../adapters/metaCuratedAdapter')
+const { fetchYouTube, fetchYouTubeUrl } = require('../adapters/apifyYoutubeAdapter')
+const { fetchX, fetchXUrl } = require('../adapters/apifyXAdapter')
+const { fetchInstagram, fetchInstagramUrl } = require('../adapters/apifyInstagramAdapter')
+const { fetchTikTok, fetchTikTokUrl } = require('../adapters/apifyTikTokAdapter')
+const { fetchFacebook, fetchFacebookUrl } = require('../adapters/apifyFacebookAdapter')
+const { isApifyConfigured } = require('../utils/apifyClient')
 
-const ADAPTER_TIMEOUT_MS = 14000
+const ADAPTER_TIMEOUT_MS = 45000
+const DEFAULT_PLATFORMS = ['news', 'youtube', 'x', 'instagram', 'tiktok', 'facebook']
 
 const withTimeout = (promise, ms, label) =>
   Promise.race([
@@ -40,10 +44,13 @@ const scoreItem = (item, keywords) => {
     (item.metrics?.reposts || 0) * 4
   const engagementBonus = Math.log10(engagementTotal + 10)
 
+  const outlierRatio = Number(item.outlierRatio) || 0
+  const outlierBonus = outlierRatio > 1 ? Math.min(4, Math.log2(outlierRatio + 1) * 1.5) : 0
+
   const customBoost = item.matchedFrom === 'custom_handle' ? 3.5 : item.matchedFrom === 'curated' ? 1.5 : 0
   const weight = Number(item.sourceWeight) || 1
 
-  return Number(((keywordScore + recencyBonus + engagementBonus + customBoost) * weight).toFixed(2))
+  return Number(((keywordScore + recencyBonus + engagementBonus + outlierBonus + customBoost) * weight).toFixed(2))
 }
 
 const runAdapter = async (platform, fn) => {
@@ -80,7 +87,7 @@ const gatherStoryData = async ({
   topic,
   sources = [],
   customHandles = [],
-  platforms = ['news', 'youtube', 'x', 'instagram', 'facebook'],
+  platforms = DEFAULT_PLATFORMS,
   timeWindowHours = 168
 }) => {
   const requested = new Set(platforms.map(p => String(p).toLowerCase()))
@@ -93,13 +100,16 @@ const gatherStoryData = async ({
     tasks.push(runAdapter('youtube', () => fetchYouTube({ topic, sources, customHandles })))
   }
   if (requested.has('x')) {
-    tasks.push(runAdapter('x', () => fetchXTwitter({ topic, sources, customHandles })))
+    tasks.push(runAdapter('x', () => fetchX({ topic, sources, customHandles })))
   }
   if (requested.has('instagram')) {
-    tasks.push(runAdapter('instagram', () => fetchMetaPlatform({ platform: 'instagram', topic, sources, customHandles })))
+    tasks.push(runAdapter('instagram', () => fetchInstagram({ topic, sources, customHandles })))
+  }
+  if (requested.has('tiktok')) {
+    tasks.push(runAdapter('tiktok', () => fetchTikTok({ topic, sources, customHandles })))
   }
   if (requested.has('facebook')) {
-    tasks.push(runAdapter('facebook', () => fetchMetaPlatform({ platform: 'facebook', topic, sources, customHandles })))
+    tasks.push(runAdapter('facebook', () => fetchFacebook({ topic, sources, customHandles })))
   }
 
   const results = await Promise.all(tasks)
@@ -144,4 +154,25 @@ const gatherStoryData = async ({
   }
 }
 
-module.exports = { gatherStoryData }
+/**
+ * Fetches rich metadata/metrics for a single pasted social media URL via Apify.
+ * Returns a NormalizedItem or null if Apify is unconfigured / platform unsupported.
+ */
+const fetchSinglePostByUrl = async (url = '') => {
+  const cleanUrl = String(url || '').trim()
+  if (!cleanUrl || !isApifyConfigured()) return null
+
+  const lower = cleanUrl.toLowerCase()
+  if (lower.includes('instagram.com')) return fetchInstagramUrl(cleanUrl)
+  if (lower.includes('tiktok.com')) return fetchTikTokUrl(cleanUrl)
+  if (lower.includes('x.com') || lower.includes('twitter.com')) return fetchXUrl(cleanUrl)
+  if (lower.includes('youtube.com') || lower.includes('youtu.be')) return fetchYouTubeUrl(cleanUrl)
+  if (lower.includes('facebook.com') || lower.includes('fb.watch')) return fetchFacebookUrl(cleanUrl)
+  return null
+}
+
+module.exports = {
+  DEFAULT_PLATFORMS,
+  gatherStoryData,
+  fetchSinglePostByUrl
+}

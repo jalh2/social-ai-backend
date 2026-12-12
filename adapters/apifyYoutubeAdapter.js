@@ -1,0 +1,282 @@
+const TrackedSource = require('../models/trackedSourceModel')
+const { isApifyConfigured, getActorId, runActorSync } = require('../utils/apifyClient')
+const { normalizeItem, computeOutlierRatio } = require('../utils/normalizeItem')
+
+const MAX_CHANNELS_PER_RUN = 4
+const RESULTS_PER_QUERY = 8
+
+const cleanChannelHandle = (h = '') =>
+  String(h || '')
+    .trim()
+    .replace(/^https?:\/\/(www\.)?youtube\.com\/(@|c\/|channel\/|user\/)?/i, '')
+    .replace(/^@+/, '')
+    .split(/[/?#]/)[0]
+    .trim()
+
+const parseDurationToSec = (duration) => {
+  if (typeof duration === 'number' && Number.isFinite(duration)) return Math.max(0, Math.round(duration))
+  const str = String(duration || '').trim()
+  if (!str) return 0
+  const parts = str.split(':').map(Number)
+  if (parts.some(Number.isNaN)) return 0
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2]
+  if (parts.length === 2) return parts[0] * 60 + parts[1]
+  return parts[0] || 0
+}
+
+const extractVideoId = (raw = {}) => {
+  if (raw.id) return String(raw.id)
+  const url = String(raw.url || '')
+  const watchMatch = url.match(/[?&]v=([a-zA-Z0-9_-]{6,})/)
+  if (watchMatch) return watchMatch[1]
+  const shortMatch = url.match(/\/shorts\/([a-zA-Z0-9_-]{6,})/)
+  if (shortMatch) return shortMatch[1]
+  const youtuBeMatch = url.match(/youtu\.be\/([a-zA-Z0-9_-]{6,})/)
+  return youtuBeMatch ? youtuBeMatch[1] : ''
+}
+
+const tryFetchTranscript = async (videoId) => {
+  if (!videoId) return ''
+  try {
+    const mod = await import('youtube-transcript-plus')
+    const fetchTranscript = mod.fetchTranscript || mod.default?.fetchTranscript
+    if (typeof fetchTranscript !== 'function') return ''
+    const segments = await Promise.race([
+      fetchTranscript(videoId),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('transcript timeout')), 3500))
+    ])
+    if (!Array.isArray(segments) || segments.length === 0) return ''
+    return segments.map(s => s.text).join(' ').replace(/\s+/g, ' ').trim().slice(0, 3500)
+  } catch {
+    return ''
+  }
+}
+
+const mapRawYouTubeVideo = (raw, { matchedSource, matchedFrom, creatorAvgViews = 0 }) => {
+  const videoId = extractVideoId(raw)
+  const channelName = String(raw.channelName || raw.channelTitle || raw.author || '').trim()
+  const channelHandle = cleanChannelHandle(raw.channelUsername || raw.channelUrl || channelName)
+  const url = raw.url || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : '')
+  const views = Number(raw.viewCount || raw.views || 0)
+  const likes = Number(raw.likes || raw.likeCount || 0)
+  const comments = Number(raw.commentsCount || raw.commentCount || 0)
+  const durationSec = parseDurationToSec(raw.duration)
+
+  const subtitleText = Array.isArray(raw.subtitles)
+    ? raw.subtitles.map(s => s.plaintext || s.text || '').join(' ').trim()
+    : String(raw.transcript || '')
+
+  const weight = matchedSource
+    ? (Number(matchedSource.weight) || 1) + 0.15
+    : (matchedFrom === 'custom_handle' ? 1.25 : 0.95)
+
+  return normalizeItem({
+    platform: 'youtube',
+    id: videoId || url,
+    sourceName: matchedSource ? matchedSource.name : (channelName || 'YouTube'),
+    authorHandle: channelHandle ? `@${channelHandle}` : channelName,
+    title: raw.title || '',
+    text: raw.text || raw.description || raw.title || '',
+    thumbnailUrl: raw.thumbnailUrl || raw.thumbnail || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : ''),
+    url,
+    publishedAt: raw.date || raw.publishedAt || raw.uploadDate,
+    metrics: { views, likes, comments, reposts: 0 },
+    mediaType: 'video',
+    mediaUrl: url,
+    durationSec,
+    transcript: subtitleText,
+    creatorAvgViews,
+    outlierRatio: computeOutlierRatio(views, creatorAvgViews),
+    matchedFrom,
+    sourceWeight: weight
+  })
+}
+
+const persistBaselines = async (updates) => {
+  if (!updates.length || !TrackedSource?.db || TrackedSource.db.readyState !== 1) return
+  await Promise.allSettled(
+    updates.map(({ sourceId, avgViews, followerCount }) => {
+      const $set = { 'baselineMetrics.lastScrapedAt': new Date() }
+      if (avgViews > 0) $set['baselineMetrics.avgViews'] = Math.round(avgViews)
+      if (followerCount > 0) $set['baselineMetrics.followerCount'] = Math.round(followerCount)
+      return TrackedSource.updateOne({ _id: sourceId }, { $set })
+    })
+  )
+}
+
+const applyOutlierMetrics = async (rawVideos, ytSources) => {
+  const byChannel = new Map()
+  for (const v of rawVideos) {
+    const key = String(v.channelName || v.channelUsername || '').toLowerCase().trim()
+    if (!key) continue
+    if (!byChannel.has(key)) byChannel.set(key, [])
+    byChannel.get(key).push(v)
+  }
+
+  const avgByChannel = new Map()
+  const baselineUpdates = []
+
+  for (const [chanKey, videos] of byChannel.entries()) {
+    const viewVals = videos.map(v => Number(v.viewCount || v.views || 0)).filter(v => v > 0)
+    const matchedSource = ytSources.find(s => {
+      const target = cleanChannelHandle(s.handles?.youtube).toLowerCase()
+      return target && (chanKey.includes(target) || target.includes(chanKey))
+    })
+
+    const storedAvg = Number(matchedSource?.baselineMetrics?.avgViews || 0)
+    const computedAvg = viewVals.length > 0
+      ? viewVals.reduce((sum, v) => sum + v, 0) / viewVals.length
+      : storedAvg
+
+    const finalAvg = viewVals.length >= 2 ? computedAvg : (storedAvg || computedAvg)
+    avgByChannel.set(chanKey, finalAvg)
+
+    if (matchedSource?._id && finalAvg > 0) {
+      const subs = Number(videos[0]?.numberOfSubscribers || 0)
+      baselineUpdates.push({ sourceId: matchedSource._id, avgViews: finalAvg, followerCount: subs })
+    }
+  }
+
+  await persistBaselines(baselineUpdates)
+  return avgByChannel
+}
+
+const fetchYouTube = async ({ topic = '', sources = [], customHandles = [], limit = 16 } = {}) => {
+  if (!isApifyConfigured()) {
+    return {
+      platform: 'youtube',
+      ok: false,
+      items: [],
+      error: 'APIFY_API_TOKEN is not configured',
+      note: 'Set APIFY_API_TOKEN in backend/.env to crawl YouTube via Apify.'
+    }
+  }
+
+  const cleanCustom = customHandles.map(cleanChannelHandle).filter(Boolean)
+  const ytSources = sources
+    .filter(s => s.isActive !== false && s.handles && cleanChannelHandle(s.handles.youtube))
+    .sort((a, b) => (Number(b.weight) || 1) - (Number(a.weight) || 1))
+
+  const startUrls = []
+  const seen = new Set()
+  for (const h of cleanCustom.slice(0, 2)) {
+    const key = h.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      startUrls.push({ url: `https://www.youtube.com/@${h}/videos` })
+    }
+  }
+  for (const s of ytSources) {
+    if (startUrls.length >= MAX_CHANNELS_PER_RUN) break
+    const h = cleanChannelHandle(s.handles.youtube)
+    const key = h.toLowerCase()
+    if (h && !seen.has(key)) {
+      seen.add(key)
+      startUrls.push({ url: `https://www.youtube.com/@${h}/videos` })
+    }
+  }
+
+  const cleanTopic = String(topic || '').trim()
+  const actorInput = {
+    maxResults: RESULTS_PER_QUERY,
+    maxResultsShorts: 4,
+    maxResultStreams: 0
+  }
+  if (cleanTopic) {
+    actorInput.searchQueries = [cleanTopic]
+  }
+  if (startUrls.length > 0 && !cleanTopic) {
+    actorInput.startUrls = startUrls
+  } else if (startUrls.length > 0) {
+    actorInput.startUrls = startUrls.slice(0, 2)
+  }
+
+  if (!actorInput.searchQueries && !actorInput.startUrls) {
+    return {
+      platform: 'youtube',
+      ok: true,
+      items: [],
+      note: 'No YouTube channels or topic query provided.'
+    }
+  }
+
+  const actorId = getActorId('youtube')
+  const rawVideos = await runActorSync(actorId, actorInput, {
+    timeoutSecs: 38,
+    maxItems: Math.max(16, limit + 4)
+  })
+
+  const avgByChannel = await applyOutlierMetrics(rawVideos, ytSources)
+  const customSet = new Set(cleanCustom.map(h => h.toLowerCase()))
+
+  const items = rawVideos
+    .filter(v => v && (v.id || v.url || v.title))
+    .map(video => {
+      const chanKey = String(video.channelName || video.channelUsername || '').toLowerCase().trim()
+      const matchedSource = ytSources.find(s => {
+        const target = cleanChannelHandle(s.handles?.youtube).toLowerCase()
+        return target && (chanKey.includes(target) || target.includes(chanKey))
+      }) || null
+      const matchedCustom = [...customSet].some(h => chanKey.includes(h))
+      const matchedFrom = matchedCustom
+        ? 'custom_handle'
+        : (matchedSource ? 'curated' : 'topic_search')
+      const creatorAvgViews = avgByChannel.get(chanKey) || 0
+      return mapRawYouTubeVideo(video, { matchedSource, matchedFrom, creatorAvgViews })
+    })
+    .slice(0, limit)
+
+  // Fast free transcript enrichment via youtube-transcript-plus for top 3 items
+  await Promise.allSettled(
+    items.slice(0, 3).map(async (item) => {
+      if (item.transcript) return
+      const videoId = item.uid.replace(/^youtube:/, '')
+      const transcript = await tryFetchTranscript(videoId)
+      if (transcript) {
+        item.transcript = transcript
+      }
+    })
+  )
+
+  return {
+    platform: 'youtube',
+    ok: true,
+    items,
+    note: items.length === 0
+      ? `Apify (${actorId}) returned 0 YouTube videos.`
+      : `Crawled YouTube via Apify (${items.length} videos).`
+  }
+}
+
+const fetchYouTubeUrl = async (url) => {
+  if (!isApifyConfigured()) {
+    throw new Error('APIFY_API_TOKEN is not configured')
+  }
+  const actorId = getActorId('youtube')
+  const rawVideos = await runActorSync(
+    actorId,
+    {
+      startUrls: [{ url }],
+      maxResults: 1,
+      maxResultsShorts: 1,
+      maxResultStreams: 0
+    },
+    { timeoutSecs: 30, maxItems: 1 }
+  )
+  const first = rawVideos[0]
+  if (!first) return null
+  const item = mapRawYouTubeVideo(first, { matchedSource: null, matchedFrom: 'manual', creatorAvgViews: 0 })
+  if (!item.transcript) {
+    const videoId = item.uid.replace(/^youtube:/, '')
+    const transcript = await tryFetchTranscript(videoId)
+    if (transcript) item.transcript = transcript
+  }
+  return item
+}
+
+module.exports = {
+  fetchYouTube,
+  fetchYouTubeUrl,
+  mapRawYouTubeVideo,
+  tryFetchTranscript
+}

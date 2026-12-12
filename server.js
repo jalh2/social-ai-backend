@@ -6,11 +6,14 @@ const session = require('express-session')
 const MongoStore = require('connect-mongo')
 const connectDB = require('./config')
 const userRoutes = require('./routes/userRoutes')
+const nicheRoutes = require('./routes/nicheRoutes')
 const sourceRoutes = require('./routes/sourceRoutes')
 const storyRoutes = require('./routes/storyRoutes')
 const scriptRoutes = require('./routes/scriptRoutes')
+const viralScriptRoutes = require('./routes/viralScriptRoutes')
 const clipRoutes = require('./routes/clipRoutes')
 const thumbnailRoutes = require('./routes/thumbnailRoutes')
+const creatorKitRoutes = require('./routes/creatorKitRoutes')
 const { autoLoginAdmin } = require('./middleware/auth')
 const { notFound, errorHandler } = require('./middleware/errorMiddleware')
 
@@ -22,8 +25,8 @@ const corsOptions = {
   origin: (origin, callback) => callback(null, origin || true),
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin'],
-  exposedHeaders: ['Set-Cookie', 'Content-Disposition'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin', 'Range'],
+  exposedHeaders: ['Set-Cookie', 'Content-Disposition', 'Content-Range', 'Accept-Ranges', 'Content-Length'],
   optionsSuccessStatus: 200
 }
 
@@ -35,6 +38,8 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }))
 
 app.use('/uploads', express.static(path.join(__dirname, 'uploads'), {
   setHeaders: (res, filePath) => {
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
+    res.setHeader('Accept-Ranges', 'bytes')
     if (res.req.query.download !== undefined) {
       const name = res.req.query.name || path.basename(filePath)
       res.setHeader('Content-Disposition', `attachment; filename="${String(name).replace(/"/g, '')}"`)
@@ -70,11 +75,14 @@ app.get('/api/health', (req, res) => {
 })
 
 app.use('/api/users', userRoutes)
+app.use('/api/niches', nicheRoutes)
 app.use('/api/sources', sourceRoutes)
 app.use('/api/stories', storyRoutes)
 app.use('/api/scripts', scriptRoutes)
+app.use('/api/viral-scripts', viralScriptRoutes)
 app.use('/api/clips', clipRoutes)
 app.use('/api/thumbnails', thumbnailRoutes)
+app.use('/api/creator-kit', creatorKitRoutes)
 
 app.use(notFound)
 app.use(errorHandler)

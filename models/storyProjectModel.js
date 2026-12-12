@@ -4,7 +4,7 @@ const collectedItemSchema = new mongoose.Schema({
   uid: { type: String, required: true },
   platform: {
     type: String,
-    enum: ['news', 'youtube', 'x', 'instagram', 'facebook', 'manual'],
+    enum: ['news', 'youtube', 'x', 'instagram', 'tiktok', 'facebook', 'manual'],
     required: true
   },
   sourceName: { type: String, default: '' },
@@ -20,6 +20,16 @@ const collectedItemSchema = new mongoose.Schema({
     comments: { type: Number, default: 0 },
     reposts: { type: Number, default: 0 }
   },
+  mediaType: {
+    type: String,
+    enum: ['video', 'image', 'carousel', 'article'],
+    default: 'article'
+  },
+  mediaUrl: { type: String, default: '' },
+  durationSec: { type: Number, default: 0 },
+  transcript: { type: String, default: '' },
+  creatorAvgViews: { type: Number, default: 0 },
+  outlierRatio: { type: Number, default: 0 },
   matchedFrom: {
     type: String,
     enum: ['curated', 'custom_handle', 'topic_search', 'manual'],
@@ -43,9 +53,10 @@ const adapterStatusSchema = new mongoose.Schema({
 
 const storyProjectSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  nicheId: { type: mongoose.Schema.Types.ObjectId, ref: 'NicheProfile', index: true },
   topicPrompt: { type: String, required: true, trim: true },
   customHandles: { type: [String], default: [] },
-  platforms: { type: [String], default: ['news', 'youtube', 'x', 'instagram', 'facebook'] },
+  platforms: { type: [String], default: ['news', 'youtube', 'x', 'instagram', 'tiktok', 'facebook'] },
   timeWindowHours: { type: Number, default: 168 },
   items: { type: [collectedItemSchema], default: [] },
   adapterStatus: { type: [adapterStatusSchema], default: [] },

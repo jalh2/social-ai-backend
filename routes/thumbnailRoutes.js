@@ -5,6 +5,9 @@ const {
   processSubject,
   generateThumbnail,
   generateSplitThumbnail,
+  extractStyle,
+  generateStyleMatch,
+  suggestHooks,
   listThumbnails,
   serveThumbnailFile,
   removeThumbnail
@@ -31,6 +34,14 @@ router.post(
   upload.fields([{ name: 'image1', maxCount: 1 }, { name: 'image2', maxCount: 1 }]),
   generateSplitThumbnail
 )
+router.post('/extract-style', requireAuth, upload.single('styleRef'), extractStyle)
+router.post(
+  '/generate-style-match',
+  requireAuth,
+  upload.fields([{ name: 'styleRef', maxCount: 1 }, { name: 'creatorAssets', maxCount: 3 }]),
+  generateStyleMatch
+)
+router.post('/suggest-hooks', requireAuth, suggestHooks)
 router.get('/', requireAuth, listThumbnails)
 router.get('/:fileName/file', requireAuth, serveThumbnailFile)
 router.delete('/:fileName', requireAuth, removeThumbnail)

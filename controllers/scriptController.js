@@ -1,5 +1,6 @@
 const StoryProject = require('../models/storyProjectModel')
 const Script = require('../models/scriptModel')
+const NicheProfile = require('../models/nicheProfileModel')
 const { generateScriptFromSelected, regenerateSingleBeat } = require('../services/scriptWriterService')
 const { prepareScriptAssetsFolder, streamFolderAsZip } = require('../services/assetBundleService')
 
@@ -34,16 +35,20 @@ const generateScript = async (req, res) => {
     return res.status(400).json({ message: 'Select at least 1 card for your script before generating.' })
   }
 
+  const niche = story.nicheId ? await NicheProfile.findById(story.nicheId).lean() : null
+
   const generated = await generateScriptFromSelected({
     topicPrompt: story.topicPrompt,
     selectedItems,
     format,
     tone,
-    creatorAngle
+    creatorAngle,
+    niche
   })
 
   const script = await Script.create({
     storyId: story._id,
+    nicheId: story.nicheId || undefined,
     userId: req.session.user.id,
     title: generated.title,
     subtitle: generated.subtitle,
@@ -167,13 +172,17 @@ const regenerateBeat = async (req, res) => {
   if (!script) return res.status(404).json({ message: 'Script not found.' })
 
   const story = await StoryProject.findById(script.storyId).lean()
+  const niche = (script.nicheId || story?.nicheId)
+    ? await NicheProfile.findById(script.nicheId || story.nicheId).lean()
+    : null
   const selectedItems = (story?.items || []).filter(i => i.selectedForScript && !i.excluded)
 
   const updatedBeat = await regenerateSingleBeat({
     script: script.toObject(),
     beatNumber: Number(beatNumber),
     instruction,
-    selectedItems
+    selectedItems,
+    niche
   })
 
   const idx = script.beats.findIndex(b => b.beatNumber === Number(beatNumber))

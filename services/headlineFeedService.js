@@ -1,20 +1,20 @@
 const Parser = require('rss-parser')
 const crypto = require('crypto')
+const NicheProfile = require('../models/nicheProfileModel')
 const TrackedSource = require('../models/trackedSourceModel')
-const { upsertDefaultSources } = require('../seeds/seedSources')
+const { upsertDefaultSources, ensureDefaultHipHopNiche } = require('../seeds/seedSources')
 const { stripHtml, safeDate } = require('../utils/normalizeItem')
 const { scoreConflict } = require('../utils/conflictScorer')
 
 const parser = new Parser({
   timeout: 7000,
   headers: {
-    'User-Agent': 'Mozilla/5.0 (compatible; SocialAI-HipHopDesk/1.0)'
+    'User-Agent': 'Mozilla/5.0 (compatible; SocialAI-ResearchDesk/2.0)'
   }
 })
 
 const CACHE_TTL_MS = 15 * 60 * 1000
-let cachedFeed = null
-let cacheExpiresAt = 0
+const cacheByNiche = new Map()
 
 const cleanSuggestedTopic = (rawTitle = '') => {
   // Strip trailing outlet suffixes like " - Complex", " | HipHopDX", " – XXL"
@@ -74,21 +74,40 @@ const PURE_HIPHOP_DOMAINS = new Set([
 
 const CONFLICT_QUERY_TERMS = '(beef OR diss OR feud OR slams OR blasts OR "calls out" OR "claps back" OR exposed OR lawsuit OR sued OR arrested OR indicted OR backlash OR controversy OR scandal OR accuses OR fight OR brawl)'
 
-const fetchScopedGoogleHeadlines = async (domainSources) => {
-  if (!domainSources.length) return []
+const formatOrTerms = (terms = []) => {
+  const cleaned = terms.map(t => String(t || '').trim()).filter(Boolean).slice(0, 16)
+  if (!cleaned.length) return ''
+  return `(${cleaned.map(t => (/\s/.test(t) ? `"${t}"` : t)).join(' OR ')})`
+}
+
+const fetchScopedGoogleHeadlines = async (domainSources, niche) => {
   const domainMap = new Map()
   domainSources.forEach(s => domainMap.set(s.handles.domain.toLowerCase(), s))
 
-  const pureDomains = [...domainMap.keys()].filter(d => PURE_HIPHOP_DOMAINS.has(d)).slice(0, 12)
-  const broadDomains = [...domainMap.keys()].filter(d => !PURE_HIPHOP_DOMAINS.has(d)).slice(0, 8)
+  const angleTermsExpr = formatOrTerms(niche?.angleQueryTerms) || CONFLICT_QUERY_TERMS
+  const nicheKeywordsExpr = formatOrTerms(niche?.keywords?.length ? niche.keywords : [niche?.name || 'news'])
 
   const queries = []
-  for (let i = 0; i < pureDomains.length; i += 6) {
-    const group = pureDomains.slice(i, i + 6)
-    queries.push(`(${group.map(d => `site:${d}`).join(' OR ')}) ${CONFLICT_QUERY_TERMS} when:7d`)
-  }
-  if (broadDomains.length > 0) {
-    queries.push(`(${broadDomains.map(d => `site:${d}`).join(' OR ')}) ("hip hop" OR hip-hop OR rap OR rapper) ${CONFLICT_QUERY_TERMS} when:7d`)
+  if (niche?.slug === 'hip-hop') {
+    const pureDomains = [...domainMap.keys()].filter(d => PURE_HIPHOP_DOMAINS.has(d)).slice(0, 12)
+    const broadDomains = [...domainMap.keys()].filter(d => !PURE_HIPHOP_DOMAINS.has(d)).slice(0, 8)
+    for (let i = 0; i < pureDomains.length; i += 6) {
+      const group = pureDomains.slice(i, i + 6)
+      queries.push(`(${group.map(d => `site:${d}`).join(' OR ')}) ${angleTermsExpr} when:7d`)
+    }
+    if (broadDomains.length > 0) {
+      queries.push(`(${broadDomains.map(d => `site:${d}`).join(' OR ')}) ${nicheKeywordsExpr} ${angleTermsExpr} when:7d`)
+    }
+  } else if (domainMap.size > 0) {
+    const allDomains = [...domainMap.keys()].slice(0, 12)
+    for (let i = 0; i < allDomains.length; i += 6) {
+      const group = allDomains.slice(i, i + 6)
+      queries.push(`(${group.map(d => `site:${d}`).join(' OR ')}) ${nicheKeywordsExpr} when:7d`)
+    }
+    queries.push(`${nicheKeywordsExpr} ${angleTermsExpr} when:7d`)
+  } else {
+    queries.push(`${nicheKeywordsExpr} ${angleTermsExpr} when:7d`)
+    queries.push(`${nicheKeywordsExpr} when:7d`)
   }
 
   const settled = await Promise.allSettled(
@@ -112,7 +131,7 @@ const fetchScopedGoogleHeadlines = async (domainSources) => {
           title: cleanSuggestedTopic(rawTitle),
           suggestedTopic: cleanSuggestedTopic(rawTitle),
           snippet: stripHtml(item.contentSnippet || '').slice(0, 220),
-          sourceName: matched ? matched.name : (sourceLabel || trailingOutlet || 'Hip-Hop News'),
+          sourceName: matched ? matched.name : (sourceLabel || trailingOutlet || niche?.name || 'News'),
           category: matched ? matched.category : 'publications',
           platform: 'news',
           url: item.link || '',
@@ -126,23 +145,34 @@ const fetchScopedGoogleHeadlines = async (domainSources) => {
   return settled.filter(r => r.status === 'fulfilled').flatMap(r => r.value)
 }
 
-const getSuggestedHeadlines = async ({ forceRefresh = false, limit = 24 } = {}) => {
-  if (!forceRefresh && cachedFeed && Date.now() < cacheExpiresAt) {
-    return { ...cachedFeed, fromCache: true }
-  }
-
+const getSuggestedHeadlines = async ({ nicheId = null, forceRefresh = false, limit = 24 } = {}) => {
   const count = await TrackedSource.countDocuments()
   if (count === 0) {
     await upsertDefaultSources()
   }
 
-  const activeSources = await TrackedSource.find({ isActive: true }).lean()
+  let niche = null
+  if (nicheId) {
+    niche = await NicheProfile.findById(nicheId).lean()
+  }
+  if (!niche) {
+    const defaultNiche = await ensureDefaultHipHopNiche()
+    niche = defaultNiche.toObject ? defaultNiche.toObject() : defaultNiche
+  }
+
+  const cacheKey = String(niche._id)
+  const cached = cacheByNiche.get(cacheKey)
+  if (!forceRefresh && cached && Date.now() < cached.expiresAt) {
+    return { ...cached.data, fromCache: true }
+  }
+
+  const activeSources = await TrackedSource.find({ nicheId: niche._id, isActive: true }).lean()
   const rssSources = activeSources.filter(s => s.handles?.rssUrl).slice(0, 8)
   const domainSources = activeSources.filter(s => s.handles?.domain)
 
   const tasks = [
     ...rssSources.map(src => fetchDirectRss(src)),
-    fetchScopedGoogleHeadlines(domainSources)
+    fetchScopedGoogleHeadlines(domainSources, niche)
   ]
 
   const settled = await Promise.allSettled(tasks)
@@ -151,13 +181,15 @@ const getSuggestedHeadlines = async ({ forceRefresh = false, limit = 24 } = {}) 
     .flatMap(r => r.value)
     .filter(item => item.title && item.url)
 
-  // Score every headline and strictly keep ONLY negative/conflict stories (remove all good PR / neutral items)
-  const scored = raw
-    .map(item => ({
-      ...item,
-      ...scoreConflict(item.title, item.snippet)
-    }))
-    .filter(item => item.hasConflict)
+  const allScored = raw.map(item => ({
+    ...item,
+    ...scoreConflict(item.title, item.snippet)
+  }))
+
+  // Strictly filter to conflict stories only for niches with strictConflictFilter enabled (e.g. Hip-Hop)
+  const scored = niche.strictConflictFilter
+    ? allScored.filter(item => item.hasConflict)
+    : allScored
 
   scored.sort((a, b) => {
     if (b.conflictScore !== a.conflictScore) return b.conflictScore - a.conflictScore
@@ -186,13 +218,17 @@ const getSuggestedHeadlines = async ({ forceRefresh = false, limit = 24 } = {}) 
   }
 
   const result = {
+    nicheId: niche._id,
+    nicheName: niche.name,
     headlines: curated,
     sourcesChecked: rssSources.length + domainSources.length,
     fetchedAt: new Date().toISOString()
   }
 
-  cachedFeed = result
-  cacheExpiresAt = Date.now() + CACHE_TTL_MS
+  cacheByNiche.set(cacheKey, {
+    data: result,
+    expiresAt: Date.now() + CACHE_TTL_MS
+  })
 
   return { ...result, fromCache: false }
 }

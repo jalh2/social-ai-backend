@@ -1,7 +1,15 @@
 const TrackedSource = require('../models/trackedSourceModel')
-const { upsertDefaultSources } = require('../seeds/seedSources')
+const { upsertDefaultSources, ensureDefaultHipHopNiche } = require('../seeds/seedSources')
 
 const cleanHandle = (value = '') => String(value).trim().replace(/^@+/, '')
+
+const resolveNicheId = async (rawNicheId) => {
+  if (rawNicheId && String(rawNicheId).trim()) {
+    return String(rawNicheId).trim()
+  }
+  const hipHop = await ensureDefaultHipHopNiche()
+  return hipHop._id
+}
 
 const slugify = (value = '') =>
   String(value)
@@ -16,8 +24,9 @@ const listSources = async (req, res) => {
     await upsertDefaultSources()
   }
 
-  const { category, platform, q, activeOnly } = req.query
-  const filter = {}
+  const { category, platform, q, activeOnly, nicheId } = req.query
+  const resolvedNicheId = await resolveNicheId(nicheId)
+  const filter = { nicheId: resolvedNicheId }
 
   if (category && category !== 'all') {
     filter.category = category
@@ -27,7 +36,7 @@ const listSources = async (req, res) => {
     filter.isActive = true
   }
 
-  if (platform && ['x', 'instagram', 'facebook', 'youtube', 'domain', 'rssUrl'].includes(platform)) {
+  if (platform && ['x', 'instagram', 'tiktok', 'facebook', 'youtube', 'domain', 'rssUrl'].includes(platform)) {
     filter[`handles.${platform}`] = { $ne: '' }
   }
 
@@ -37,6 +46,7 @@ const listSources = async (req, res) => {
       { name: regex },
       { 'handles.x': regex },
       { 'handles.instagram': regex },
+      { 'handles.tiktok': regex },
       { 'handles.facebook': regex },
       { 'handles.youtube': regex },
       { 'handles.domain': regex }
@@ -53,11 +63,13 @@ const seedSources = async (req, res) => {
 }
 
 const createSource = async (req, res) => {
-  const { name, category = 'custom', handles = {}, weight = 1.1 } = req.body
+  const { name, category = 'custom', handles = {}, weight = 1.1, nicheId, isCrossNiche = false } = req.body
+  const resolvedNicheId = await resolveNicheId(nicheId)
 
   const cleanedHandles = {
     x: cleanHandle(handles.x),
     instagram: cleanHandle(handles.instagram),
+    tiktok: cleanHandle(handles.tiktok),
     facebook: cleanHandle(handles.facebook),
     youtube: String(handles.youtube || '').trim(),
     domain: String(handles.domain || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, ''),
@@ -65,24 +77,26 @@ const createSource = async (req, res) => {
   }
 
   const hasAnyHandle = Object.values(cleanedHandles).some(Boolean)
-  const displayName = String(name || cleanedHandles.x || cleanedHandles.instagram || cleanedHandles.youtube || cleanedHandles.facebook || '').trim()
+  const displayName = String(name || cleanedHandles.x || cleanedHandles.instagram || cleanedHandles.tiktok || cleanedHandles.youtube || cleanedHandles.facebook || '').trim()
 
   if (!displayName || !hasAnyHandle) {
     return res.status(400).json({ message: 'Provide a name and at least one social handle, domain, or RSS URL.' })
   }
 
   let slug = slugify(displayName)
-  const collision = await TrackedSource.findOne({ slug })
+  const collision = await TrackedSource.findOne({ nicheId: resolvedNicheId, slug })
   if (collision) {
     slug = `${slug}-${Date.now().toString().slice(-4)}`
   }
 
   const created = await TrackedSource.create({
+    nicheId: resolvedNicheId,
     name: displayName,
     slug,
     category,
     handles: cleanedHandles,
     weight: Number(weight) || 1.1,
+    isCrossNiche: Boolean(isCrossNiche) || category === 'cross_niche',
     isCustom: true,
     isActive: true
   })
@@ -96,6 +110,7 @@ const updateSource = async (req, res) => {
   if (!source) return res.status(404).json({ message: 'Source not found' })
 
   if (typeof req.body.isActive === 'boolean') source.isActive = req.body.isActive
+  if (typeof req.body.isCrossNiche === 'boolean') source.isCrossNiche = req.body.isCrossNiche
   if (typeof req.body.name === 'string' && req.body.name.trim()) source.name = req.body.name.trim()
   if (typeof req.body.category === 'string') source.category = req.body.category
   if (req.body.weight !== undefined) source.weight = Number(req.body.weight) || source.weight
@@ -104,6 +119,7 @@ const updateSource = async (req, res) => {
     source.handles = {
       x: req.body.handles.x !== undefined ? cleanHandle(req.body.handles.x) : source.handles.x,
       instagram: req.body.handles.instagram !== undefined ? cleanHandle(req.body.handles.instagram) : source.handles.instagram,
+      tiktok: req.body.handles.tiktok !== undefined ? cleanHandle(req.body.handles.tiktok) : (source.handles.tiktok || ''),
       facebook: req.body.handles.facebook !== undefined ? cleanHandle(req.body.handles.facebook) : source.handles.facebook,
       youtube: req.body.handles.youtube !== undefined ? String(req.body.handles.youtube).trim() : source.handles.youtube,
       domain: req.body.handles.domain !== undefined
@@ -125,11 +141,15 @@ const deleteSource = async (req, res) => {
 }
 
 const bulkToggleSources = async (req, res) => {
-  const { category, isActive } = req.body
+  const { category, isActive, nicheId } = req.body
   if (typeof isActive !== 'boolean') {
     return res.status(400).json({ message: 'isActive boolean is required' })
   }
-  const filter = category && category !== 'all' ? { category } : {}
+  const resolvedNicheId = await resolveNicheId(nicheId)
+  const filter = { nicheId: resolvedNicheId }
+  if (category && category !== 'all') {
+    filter.category = category
+  }
   const result = await TrackedSource.updateMany(filter, { $set: { isActive } })
   return res.json({ modifiedCount: result.modifiedCount })
 }

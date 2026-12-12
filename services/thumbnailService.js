@@ -3,7 +3,7 @@ const fs = require('fs')
 const sharp = require('sharp')
 
 const THUMBNAILS_DIR = path.join(__dirname, '..', 'uploads', 'thumbnails')
-const MAX_SAVED_THUMBNAILS = 3
+const MAX_SAVED_THUMBNAILS = 20
 
 const DEFAULT_SUBJECT_EFFECT_PROMPT =
   "Increase image sharpness to the max, add color contrast shade/texture/highlight that mimics popular YouTube thumbnails, make image 4k quality so the cutout don't reduce in quality. Don't edit or change the picture or position of the character just add the edits but keep the image as is. Apply dramatic color grading with higher contrast, deepening shadows and pushing a cinematic tone typical of popular YouTube thumbnails. Everything around him should be dim, the subject should be the only thing with color. Add realistic tears, add realistic red puffy eyes. Do NOT add any text, letters, logos, or watermarks."
@@ -692,6 +692,7 @@ module.exports = {
   buildSplitThumbnail,
   listSavedThumbnails,
   deleteSavedThumbnail,
+  pruneOldThumbnails,
   THUMBNAILS_DIR,
   MAX_SAVED_THUMBNAILS
 }

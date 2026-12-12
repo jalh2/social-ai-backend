@@ -81,6 +81,10 @@ const serveClipFile = async (req, res) => {
     return res.status(404).json({ message: 'Clip file missing on disk.' })
   }
 
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
+  res.setHeader('Accept-Ranges', 'bytes')
+  res.setHeader('Cache-Control', 'public, max-age=3600')
+
   if (req.query.download === '1' || req.query.download === 'true') {
     return res.download(filePath, safeName)
   }

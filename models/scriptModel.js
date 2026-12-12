@@ -27,6 +27,7 @@ const checklistItemSchema = new mongoose.Schema({
 
 const scriptSchema = new mongoose.Schema({
   storyId: { type: mongoose.Schema.Types.ObjectId, ref: 'StoryProject', required: true, index: true },
+  nicheId: { type: mongoose.Schema.Types.ObjectId, ref: 'NicheProfile', index: true },
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   title: { type: String, required: true, trim: true },
   subtitle: { type: String, default: '', trim: true },

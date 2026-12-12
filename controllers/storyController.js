@@ -2,15 +2,16 @@ const crypto = require('crypto')
 const TrackedSource = require('../models/trackedSourceModel')
 const StoryProject = require('../models/storyProjectModel')
 const Script = require('../models/scriptModel')
-const { upsertDefaultSources } = require('../seeds/seedSources')
-const { gatherStoryData } = require('../services/aggregatorService')
+const { upsertDefaultSources, ensureDefaultHipHopNiche } = require('../seeds/seedSources')
+const { gatherStoryData, fetchSinglePostByUrl } = require('../services/aggregatorService')
 const { getSuggestedHeadlines } = require('../services/headlineFeedService')
 const { normalizeItem } = require('../utils/normalizeItem')
 
 const CACHE_TTL_MS = 30 * 60 * 1000
 
-const buildCacheKey = ({ topicPrompt, customHandles, platforms, timeWindowHours }) => {
+const buildCacheKey = ({ nicheId, topicPrompt, customHandles, platforms, timeWindowHours }) => {
   const payload = JSON.stringify({
+    nicheId: String(nicheId || ''),
     topic: String(topicPrompt).trim().toLowerCase(),
     handles: [...customHandles].map(h => h.toLowerCase()).sort(),
     platforms: [...platforms].map(p => p.toLowerCase()).sort(),
@@ -24,15 +25,17 @@ const detectPlatformFromUrl = (url = '') => {
   if (lower.includes('youtube.com') || lower.includes('youtu.be')) return 'youtube'
   if (lower.includes('x.com') || lower.includes('twitter.com')) return 'x'
   if (lower.includes('instagram.com')) return 'instagram'
+  if (lower.includes('tiktok.com')) return 'tiktok'
   if (lower.includes('facebook.com') || lower.includes('fb.watch')) return 'facebook'
   return 'manual'
 }
 
 const researchTopic = async (req, res) => {
   const {
+    nicheId,
     topicPrompt,
     customHandles = [],
-    platforms = ['news', 'youtube', 'x', 'instagram', 'facebook'],
+    platforms = ['news', 'youtube', 'x', 'instagram', 'tiktok', 'facebook'],
     timeWindowHours = 168,
     forceRefresh = false
   } = req.body
@@ -41,15 +44,20 @@ const researchTopic = async (req, res) => {
     return res.status(400).json({ message: 'Topic prompt is required.' })
   }
 
+  const resolvedNicheId = nicheId && String(nicheId).trim()
+    ? String(nicheId).trim()
+    : (await ensureDefaultHipHopNiche())._id
+
   const cleanTopic = String(topicPrompt).trim()
   const cleanHandles = (Array.isArray(customHandles) ? customHandles : String(customHandles).split(','))
     .map(h => String(h).trim().replace(/^@+/, ''))
     .filter(Boolean)
   const cleanPlatforms = Array.isArray(platforms) && platforms.length > 0
     ? platforms
-    : ['news', 'youtube', 'x', 'instagram', 'facebook']
+    : ['news', 'youtube', 'x', 'instagram', 'tiktok', 'facebook']
 
   const cacheKey = buildCacheKey({
+    nicheId: resolvedNicheId,
     topicPrompt: cleanTopic,
     customHandles: cleanHandles,
     platforms: cleanPlatforms,
@@ -72,7 +80,7 @@ const researchTopic = async (req, res) => {
     await upsertDefaultSources()
   }
 
-  const activeSources = await TrackedSource.find({ isActive: true }).lean()
+  const activeSources = await TrackedSource.find({ nicheId: resolvedNicheId, isActive: true }).lean()
 
   const { items, adapterStatus } = await gatherStoryData({
     topic: cleanTopic,
@@ -84,6 +92,7 @@ const researchTopic = async (req, res) => {
 
   const story = await StoryProject.create({
     userId: req.session.user.id,
+    nicheId: resolvedNicheId,
     topicPrompt: cleanTopic,
     customHandles: cleanHandles,
     platforms: cleanPlatforms,
@@ -98,8 +107,13 @@ const researchTopic = async (req, res) => {
 }
 
 const listStories = async (req, res) => {
-  const stories = await StoryProject.find({})
-    .select('topicPrompt customHandles platforms timeWindowHours adapterStatus createdAt updatedAt items.selectedForScript items.excluded')
+  const filter = {}
+  if (req.query.nicheId && String(req.query.nicheId).trim()) {
+    filter.nicheId = String(req.query.nicheId).trim()
+  }
+
+  const stories = await StoryProject.find(filter)
+    .select('nicheId topicPrompt customHandles platforms timeWindowHours adapterStatus createdAt updatedAt items.selectedForScript items.excluded')
     .sort({ createdAt: -1 })
     .limit(30)
     .lean()
@@ -188,19 +202,36 @@ const addManualItem = async (req, res) => {
   const cleanUrl = String(url).trim()
   const detectedPlatform = platform || detectPlatformFromUrl(cleanUrl)
 
-  const item = normalizeItem({
-    platform: detectedPlatform,
-    id: cleanUrl,
-    sourceName: sourceName || (authorHandle ? `@${authorHandle.replace(/^@+/, '')}` : 'Manual Link'),
-    authorHandle: authorHandle ? `@${authorHandle.replace(/^@+/, '')}` : '',
-    title: title || cleanUrl,
-    text: text || 'Manually added reference link.',
-    url: cleanUrl,
-    publishedAt: new Date(),
-    matchedFrom: 'manual',
-    sourceWeight: 1.5,
-    isManual: true
-  })
+  let enriched = null
+  if (!title && !text) {
+    try {
+      enriched = await fetchSinglePostByUrl(cleanUrl)
+    } catch {
+      enriched = null
+    }
+  }
+
+  const item = enriched
+    ? {
+        ...enriched,
+        sourceName: sourceName || enriched.sourceName,
+        authorHandle: authorHandle ? `@${authorHandle.replace(/^@+/, '')}` : enriched.authorHandle,
+        selectedForScript: true,
+        isManual: true
+      }
+    : normalizeItem({
+        platform: detectedPlatform,
+        id: cleanUrl,
+        sourceName: sourceName || (authorHandle ? `@${authorHandle.replace(/^@+/, '')}` : 'Manual Link'),
+        authorHandle: authorHandle ? `@${authorHandle.replace(/^@+/, '')}` : '',
+        title: title || cleanUrl,
+        text: text || 'Manually added reference link.',
+        url: cleanUrl,
+        publishedAt: new Date(),
+        matchedFrom: 'manual',
+        sourceWeight: 1.5,
+        isManual: true
+      })
 
   story.items.unshift(item)
   await story.save()
@@ -210,7 +241,8 @@ const addManualItem = async (req, res) => {
 const listHeadlines = async (req, res) => {
   const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1'
   const limit = Math.min(40, Math.max(6, Number(req.query.limit) || 24))
-  const data = await getSuggestedHeadlines({ forceRefresh, limit })
+  const nicheId = req.query.nicheId ? String(req.query.nicheId).trim() : null
+  const data = await getSuggestedHeadlines({ nicheId, forceRefresh, limit })
   return res.json(data)
 }
 

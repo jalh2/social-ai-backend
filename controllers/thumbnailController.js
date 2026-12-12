@@ -1,5 +1,7 @@
 const path = require('path')
 const fs = require('fs')
+const CreatorKit = require('../models/creatorKitModel')
+const { CREATOR_KIT_DIR } = require('./creatorKitController')
 const {
   prepareSubject,
   buildCommentaryThumbnail,
@@ -8,6 +10,11 @@ const {
   deleteSavedThumbnail,
   THUMBNAILS_DIR
 } = require('../services/thumbnailService')
+const {
+  extractStyleBrief,
+  generateStyleThumbnail,
+  suggestThumbnailHooks
+} = require('../services/styleThumbnailService')
 
 const processSubject = async (req, res) => {
   if (!req.file || !req.file.buffer) {
@@ -168,8 +175,110 @@ const serveThumbnailFile = (req, res) => {
   if (req.query.download === '1' || req.query.download === 'true') {
     return res.download(full, safe)
   }
-  res.type('image/png')
+  const ext = path.extname(safe).toLowerCase()
+  if (ext === '.jpg' || ext === '.jpeg') res.type('image/jpeg')
+  else if (ext === '.webp') res.type('image/webp')
+  else res.type('image/png')
   return res.sendFile(full)
+}
+
+const extractStyle = async (req, res) => {
+  const imageBuffer = req.file?.buffer || null
+  const mimeType = req.file?.mimetype || 'image/jpeg'
+  const youtubeUrl = String(req.body.youtubeUrl || '').trim()
+
+  if (!imageBuffer && !youtubeUrl) {
+    return res.status(400).json({ message: 'Upload a style reference image or paste a YouTube URL.' })
+  }
+
+  const result = await extractStyleBrief({ imageBuffer, mimeType, youtubeUrl })
+  return res.json({
+    styleBrief: result.styleBrief,
+    sourceUrl: result.sourceUrl,
+    referencePreviewDataUrl: result.referencePreviewDataUrl
+  })
+}
+
+const generateStyleMatch = async (req, res) => {
+  const styleRefFile = req.files?.styleRef?.[0] || null
+  const uploadedAssets = req.files?.creatorAssets || []
+  const youtubeUrl = String(req.body.youtubeUrl || '').trim()
+
+  let parsedBrief = null
+  if (req.body.styleBrief) {
+    try {
+      parsedBrief = typeof req.body.styleBrief === 'string'
+        ? JSON.parse(req.body.styleBrief)
+        : req.body.styleBrief
+    } catch {
+      return res.status(400).json({ message: 'Invalid styleBrief JSON.' })
+    }
+  }
+
+  // Combine uploaded creator assets with any selected Creator Kit headshot IDs (up to 3 total)
+  const creatorAssets = uploadedAssets.map(f => ({
+    buffer: f.buffer,
+    mimeType: f.mimetype || 'image/jpeg'
+  }))
+
+  let kitIds = []
+  if (req.body.creatorKitIds) {
+    try {
+      const parsed = typeof req.body.creatorKitIds === 'string'
+        ? JSON.parse(req.body.creatorKitIds)
+        : req.body.creatorKitIds
+      if (Array.isArray(parsed)) kitIds = parsed.map(String)
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+
+  if (kitIds.length > 0 && creatorAssets.length < 3) {
+    const kit = await CreatorKit.findOne({ userId: req.user._id }).lean()
+    if (kit && Array.isArray(kit.headshots)) {
+      for (const hid of kitIds) {
+        if (creatorAssets.length >= 3) break
+        const found = kit.headshots.find(h => String(h._id) === hid)
+        if (!found) continue
+        const fullPath = path.join(CREATOR_KIT_DIR, path.basename(found.fileName))
+        if (fs.existsSync(fullPath)) {
+          creatorAssets.push({
+            buffer: fs.readFileSync(fullPath),
+            mimeType: found.mimeType || 'image/jpeg'
+          })
+        }
+      }
+    }
+  }
+
+  const result = await generateStyleThumbnail({
+    styleRefBuffer: styleRefFile?.buffer || null,
+    styleRefMime: styleRefFile?.mimetype || 'image/jpeg',
+    youtubeUrl,
+    styleBrief: parsedBrief,
+    creatorAssets,
+    headline: req.body.headline || '',
+    line1: req.body.line1 || '',
+    line2: req.body.line2 || '',
+    aspectRatio: req.body.aspectRatio === '9:16' ? '9:16' : '16:9',
+    textMode: req.body.textMode === 'clean_plate' ? 'clean_plate' : 'baked',
+    variationCount: Number(req.body.variationCount) || 1,
+    accentColor: req.body.accentColor || '',
+    extraNotes: req.body.extraNotes || ''
+  })
+
+  return res.status(201).json(result)
+}
+
+const suggestHooks = async (req, res) => {
+  const { scriptId = null, viralScriptId = null, topic = '' } = req.body || {}
+  const result = await suggestThumbnailHooks({
+    scriptId,
+    viralScriptId,
+    topic,
+    userId: req.user._id
+  })
+  return res.json(result)
 }
 
 const removeThumbnail = (req, res) => {
@@ -182,6 +291,9 @@ module.exports = {
   processSubject,
   generateThumbnail,
   generateSplitThumbnail,
+  extractStyle,
+  generateStyleMatch,
+  suggestHooks,
   listThumbnails,
   serveThumbnailFile,
   removeThumbnail
