@@ -155,21 +155,25 @@ const generateScriptFromSelected = async ({
   topicPrompt,
   selectedItems = [],
   format = 'long_form',
+  contentFormat = '',
   tone = 'editorial_commentary',
   creatorAngle = '',
   niche = null
 }) => {
   const compactSources = buildCompactSources(selectedItems)
   const sourceLookup = new Map(compactSources.map(s => [s.uid, s]))
+  const resolvedContentFormat = contentFormat === 'short_form' || format === 'shorts'
+    ? 'short_form'
+    : 'long_form'
 
-  const formatGuidance = format === 'shorts'
-    ? 'Build 3 to 4 tight numbered beats (Open, Core Conflict/Receipts, Context/Twist, Wrap-Up) suited for a sharp 60-90 second Short/Reel.'
-    : 'Build 6 to 8 thorough numbered beats (1. Open — ..., middle beats breaking down the conflict, receipts, context, and both sides, final beat: Wrap-Up) suited for a deep-dive commentary video.'
+  const formatGuidance = resolvedContentFormat === 'short_form'
+    ? 'SHORT-FORM (30–90 sec Reel / TikTok / Short): Build 3 to 4 tight, high-tempo numbered beats (1. Hook/Open, 2. Core Proof/Receipts, 3. Context/Twist, 4. Punchy Wrap-Up & CTA). Keep each informationBlock concise and punchy.'
+    : `LONG-FORM (${compactSources.length > 1 ? `CHAINING ${compactSources.length} SELECTED POSTS` : 'DEEP-DIVE'} — 6–12 min YouTube): Build 6 to 8 thorough numbered beats (1. Open — ..., middle beats explicitly chaining and connecting insights/receipts across all ${compactSources.length} provided sources into one escalating narrative arc, final beat: Wrap-Up & Synthesis).`
 
   const userPrompt = [
     `Story Topic: ${topicPrompt}`,
     `Today's Date: ${new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}`,
-    `Format: ${format} — ${formatGuidance}`,
+    `Content Format: ${resolvedContentFormat} (${format}) — ${formatGuidance}`,
     `Tone: ${tone}`,
     creatorAngle ? `Creator Angle / Focus: ${creatorAngle}` : '',
     '',

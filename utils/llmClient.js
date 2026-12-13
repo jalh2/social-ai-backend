@@ -1,3 +1,5 @@
+const { recordLlmUsage } = require('../services/usageTrackerService')
+
 const resolveProvider = () => {
   const explicit = String(process.env.LLM_PROVIDER || '').trim().toLowerCase()
   if (explicit === 'gemini' || (!explicit && process.env.GEMINI_API_KEY)) {
@@ -85,6 +87,17 @@ const generateStructuredJson = async ({ systemPrompt, userPrompt, jsonSchema, sc
 
     const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text
     if (!rawText) throw new Error('Gemini returned an empty response.')
+    const usage = data?.usageMetadata || {}
+    const hasExactTokens = Boolean(usage.promptTokenCount || usage.candidatesTokenCount)
+    recordLlmUsage({
+      provider,
+      model,
+      schemaName,
+      inputTokens: usage.promptTokenCount || Math.ceil((String(systemPrompt).length + String(userPrompt).length) / 4),
+      outputTokens: usage.candidatesTokenCount || Math.ceil(String(rawText).length / 4),
+      isEstimate: !hasExactTokens,
+      meta: { schemaName }
+    })
     return {
       data: JSON.parse(rawText),
       provider,
@@ -127,6 +140,17 @@ const generateStructuredJson = async ({ systemPrompt, userPrompt, jsonSchema, sc
 
   const rawText = data?.choices?.[0]?.message?.content
   if (!rawText) throw new Error('OpenAI returned an empty response.')
+  const usage = data?.usage || {}
+  const hasExactTokens = Boolean(usage.prompt_tokens || usage.completion_tokens)
+  recordLlmUsage({
+    provider,
+    model,
+    schemaName,
+    inputTokens: usage.prompt_tokens || Math.ceil((String(systemPrompt).length + String(userPrompt).length) / 4),
+    outputTokens: usage.completion_tokens || Math.ceil(String(rawText).length / 4),
+    isEstimate: !hasExactTokens,
+    meta: { schemaName }
+  })
   return {
     data: JSON.parse(rawText),
     provider,

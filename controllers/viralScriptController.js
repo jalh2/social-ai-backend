@@ -59,7 +59,7 @@ const analyzePost = async (req, res) => {
 
   // Option A: Launched from a StoryProject ContentCard
   if (!resolvedItem && storyId && itemUid) {
-    const story = await StoryProject.findOne({ _id: storyId, userId: req.user._id }).lean()
+    const story = await StoryProject.findOne({ _id: storyId, userId: req.session.user.id }).lean()
     if (!story) return res.status(404).json({ message: 'Story not found' })
     const found = (story.items || []).find(i => i.uid === itemUid)
     if (!found) return res.status(404).json({ message: 'Content item not found in story' })
@@ -117,7 +117,7 @@ const analyzePost = async (req, res) => {
 
   const niche = await resolveNiche(resolvedNicheId)
   const localClipPath = await findLocalClipPath({
-    userId: req.user._id,
+    userId: req.session.user.id,
     sourceUid: resolvedItem.uid,
     sourceUrl: resolvedItem.url
   })
@@ -129,7 +129,7 @@ const analyzePost = async (req, res) => {
   })
 
   const created = await ViralScript.create({
-    userId: req.user._id,
+    userId: req.session.user.id,
     nicheId: niche?._id || null,
     storyId: storyId || null,
     sourceItem: analysis.sourceItem,
@@ -152,7 +152,7 @@ const generateVariations = async (req, res) => {
   const { id } = req.params
   const { targetAudienceSnapshot, creatorNotes = '', nicheId } = req.body
 
-  const doc = await ViralScript.findOne({ _id: id, userId: req.user._id })
+  const doc = await ViralScript.findOne({ _id: id, userId: req.session.user.id })
   if (!doc) return res.status(404).json({ message: 'Viral script not found' })
 
   if (targetAudienceSnapshot && typeof targetAudienceSnapshot === 'object') {
@@ -190,7 +190,7 @@ const rewriteScene = async (req, res) => {
   const { id } = req.params
   const { variationIndex = 0, sceneNumber = 1, instruction = '' } = req.body
 
-  const doc = await ViralScript.findOne({ _id: id, userId: req.user._id })
+  const doc = await ViralScript.findOne({ _id: id, userId: req.session.user.id })
   if (!doc) return res.status(404).json({ message: 'Viral script not found' })
 
   const niche = await resolveNiche(doc.nicheId)
@@ -213,7 +213,7 @@ const rewriteScene = async (req, res) => {
 }
 
 const listViralScripts = async (req, res) => {
-  const filter = { userId: req.user._id }
+  const filter = { userId: req.session.user.id }
   if (req.query.nicheId) filter.nicheId = req.query.nicheId
   const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 25))
 
@@ -227,13 +227,13 @@ const listViralScripts = async (req, res) => {
 }
 
 const getViralScript = async (req, res) => {
-  const doc = await ViralScript.findOne({ _id: req.params.id, userId: req.user._id }).lean()
+  const doc = await ViralScript.findOne({ _id: req.params.id, userId: req.session.user.id }).lean()
   if (!doc) return res.status(404).json({ message: 'Viral script not found' })
   return res.json(doc)
 }
 
 const updateViralScript = async (req, res) => {
-  const doc = await ViralScript.findOne({ _id: req.params.id, userId: req.user._id })
+  const doc = await ViralScript.findOne({ _id: req.params.id, userId: req.session.user.id })
   if (!doc) return res.status(404).json({ message: 'Viral script not found' })
 
   const { targetAudienceSnapshot, variations, selectedVariationIndex } = req.body
@@ -258,7 +258,7 @@ const updateViralScript = async (req, res) => {
 }
 
 const deleteViralScript = async (req, res) => {
-  const deleted = await ViralScript.findOneAndDelete({ _id: req.params.id, userId: req.user._id })
+  const deleted = await ViralScript.findOneAndDelete({ _id: req.params.id, userId: req.session.user.id })
   if (!deleted) return res.status(404).json({ message: 'Viral script not found' })
   return res.json({ message: 'Viral script deleted', id: req.params.id })
 }

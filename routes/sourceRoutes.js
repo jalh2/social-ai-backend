@@ -6,7 +6,10 @@ const {
   createSource,
   updateSource,
   deleteSource,
-  bulkToggleSources
+  bulkToggleSources,
+  getSourceFeedHandler,
+  crawlSourceFeedHandler,
+  analyzeSourcePerformanceHandler
 } = require('../controllers/sourceController')
 const { requireAuth } = require('../middleware/auth')
 
@@ -14,6 +17,9 @@ router.get('/', requireAuth, listSources)
 router.post('/seed', requireAuth, seedSources)
 router.patch('/bulk-toggle', requireAuth, bulkToggleSources)
 router.post('/', requireAuth, createSource)
+router.get('/:id/feed', requireAuth, getSourceFeedHandler)
+router.post('/:id/crawl-feed', requireAuth, crawlSourceFeedHandler)
+router.post('/:id/analyze-performance', requireAuth, analyzeSourcePerformanceHandler)
 router.patch('/:id', requireAuth, updateSource)
 router.delete('/:id', requireAuth, deleteSource)
 

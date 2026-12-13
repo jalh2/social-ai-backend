@@ -17,9 +17,15 @@ const generateScript = async (req, res) => {
   const {
     storyId,
     format = 'long_form',
+    contentFormat = '',
     tone = 'editorial_commentary',
     creatorAngle = ''
   } = req.body
+
+  const resolvedContentFormat = contentFormat === 'short_form' || format === 'shorts'
+    ? 'short_form'
+    : 'long_form'
+  const resolvedFormat = resolvedContentFormat === 'short_form' ? 'shorts' : 'long_form'
 
   if (!storyId) {
     return res.status(400).json({ message: 'storyId is required.' })
@@ -40,7 +46,8 @@ const generateScript = async (req, res) => {
   const generated = await generateScriptFromSelected({
     topicPrompt: story.topicPrompt,
     selectedItems,
-    format,
+    format: resolvedFormat,
+    contentFormat: resolvedContentFormat,
     tone,
     creatorAngle,
     niche
@@ -55,7 +62,8 @@ const generateScript = async (req, res) => {
     topicMeta: generated.topicMeta,
     howToUse: generated.howToUse,
     hardRules: generated.hardRules,
-    format,
+    format: resolvedFormat,
+    contentFormat: resolvedContentFormat,
     tone,
     creatorAngle: String(creatorAngle || '').trim(),
     providerUsed: generated.providerUsed,
@@ -79,7 +87,7 @@ const listScripts = async (req, res) => {
   }
 
   const scripts = await Script.find(filter)
-    .select('storyId title subtitle format tone providerUsed modelUsed version beats createdAt updatedAt')
+    .select('storyId title subtitle format contentFormat tone providerUsed modelUsed version beats createdAt updatedAt')
     .sort({ createdAt: -1 })
     .limit(30)
     .lean()
@@ -91,6 +99,7 @@ const listScripts = async (req, res) => {
       title: s.title,
       subtitle: s.subtitle || '',
       format: s.format,
+      contentFormat: s.contentFormat || (s.format === 'shorts' ? 'short_form' : 'long_form'),
       tone: s.tone,
       providerUsed: s.providerUsed,
       modelUsed: s.modelUsed,

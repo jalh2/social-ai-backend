@@ -23,7 +23,7 @@ const getOrCreateKit = async (userId) => {
 }
 
 const getCreatorKit = async (req, res) => {
-  const kit = await getOrCreateKit(req.user._id)
+  const kit = await getOrCreateKit(req.session.user.id)
   return res.json({
     headshots: kit.headshots || [],
     savedStyles: kit.savedStyles || []
@@ -35,7 +35,7 @@ const addHeadshot = async (req, res) => {
     return res.status(400).json({ message: 'Please upload a headshot image.' })
   }
 
-  const kit = await getOrCreateKit(req.user._id)
+  const kit = await getOrCreateKit(req.session.user.id)
   if ((kit.headshots || []).length >= MAX_HEADSHOTS) {
     return res.status(400).json({ message: `Creator Kit limit reached (max ${MAX_HEADSHOTS} headshots). Delete one first.` })
   }
@@ -70,7 +70,7 @@ const addHeadshot = async (req, res) => {
 
 const deleteHeadshot = async (req, res) => {
   const { headshotId } = req.params
-  const kit = await getOrCreateKit(req.user._id)
+  const kit = await getOrCreateKit(req.session.user.id)
   const item = kit.headshots.id(headshotId)
   if (!item) {
     return res.status(404).json({ message: 'Headshot not found.' })
@@ -95,7 +95,7 @@ const saveStylePreset = async (req, res) => {
     return res.status(400).json({ message: 'Provide a preset name and a valid styleBrief.' })
   }
 
-  const kit = await getOrCreateKit(req.user._id)
+  const kit = await getOrCreateKit(req.session.user.id)
   if ((kit.savedStyles || []).length >= MAX_SAVED_STYLES) {
     return res.status(400).json({ message: `Saved style limit reached (max ${MAX_SAVED_STYLES}).` })
   }
@@ -124,7 +124,7 @@ const saveStylePreset = async (req, res) => {
 
 const deleteStylePreset = async (req, res) => {
   const { styleId } = req.params
-  const kit = await getOrCreateKit(req.user._id)
+  const kit = await getOrCreateKit(req.session.user.id)
   const item = kit.savedStyles.id(styleId)
   if (!item) {
     return res.status(404).json({ message: 'Saved style not found.' })

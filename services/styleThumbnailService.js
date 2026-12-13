@@ -4,6 +4,7 @@ const sharp = require('sharp')
 const Script = require('../models/scriptModel')
 const ViralScript = require('../models/viralScriptModel')
 const { generateStructuredJson } = require('../utils/llmClient')
+const { recordLlmUsage, recordImageUsage } = require('./usageTrackerService')
 const { THUMBNAILS_DIR, pruneOldThumbnails } = require('./thumbnailService')
 
 const YOUTUBE_MAX_BYTES = Math.floor(1.95 * 1024 * 1024) // < 2MB YouTube guarantee
@@ -228,6 +229,17 @@ const extractStyleBrief = async ({ imageBuffer, mimeType = 'image/jpeg', youtube
   const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text
   if (!rawText) throw new Error('Gemini Vision returned an empty style brief.')
 
+  const usage = data?.usageMetadata || {}
+  recordLlmUsage({
+    provider: 'gemini',
+    model,
+    feature: 'thumbnail_style_vision',
+    category: 'vision',
+    inputTokens: usage.promptTokenCount || 1200,
+    outputTokens: usage.candidatesTokenCount || Math.ceil(rawText.length / 4),
+    isEstimate: !(usage.promptTokenCount || usage.candidatesTokenCount)
+  })
+
   const parsed = JSON.parse(rawText)
   const styleBrief = {
     layout: String(parsed.layout || ''),
@@ -407,6 +419,17 @@ const callGeminiStyleGenerate = async ({ parts, aspectRatio = '16:9' }) => {
   if (!imgPart) {
     throw new Error('Gemini image model did not return an image.')
   }
+
+  const usage = data?.usageMetadata || {}
+  recordImageUsage({
+    provider: 'gemini',
+    model,
+    feature: 'thumbnail_image_gen',
+    imageCount: 1,
+    inputTokens: usage.promptTokenCount || 0,
+    outputTokens: usage.candidatesTokenCount || 0,
+    meta: { aspectRatio }
+  })
 
   return Buffer.from(imgPart.inlineData.data, 'base64')
 }

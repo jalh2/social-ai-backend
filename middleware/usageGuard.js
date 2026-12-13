@@ -1,0 +1,124 @@
+const UsageRecord = require('../models/usageRecordModel')
+const { getPlanById, USAGE_LIMITS_ENFORCED } = require('../config/plans')
+
+const getCurrentPeriodKey = (date = new Date()) => {
+  const year = date.getUTCFullYear()
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0')
+  return `${year}-${month}`
+}
+
+const DEFAULT_METRICS = {
+  apifyCrawls: 0,
+  scriptGenerations: 0,
+  viralAnalyses: 0,
+  thumbnailGenerations: 0,
+  clipDownloads: 0
+}
+
+/**
+ * Returns the user's current plan, usage ledger for the active period,
+ * and computed remaining allowances. Enforcement is controlled by ENFORCE_USAGE_LIMITS.
+ */
+const getUserEntitlements = async (userDoc) => {
+  const subscription = userDoc?.subscription || {
+    planId: 'free',
+    status: 'active',
+    billingProvider: 'none'
+  }
+  const plan = getPlanById(subscription.planId)
+  const periodKey = getCurrentPeriodKey()
+
+  let usage = { ...DEFAULT_METRICS }
+  if (userDoc?._id) {
+    const record = await UsageRecord.findOne({ userId: userDoc._id, periodKey }).lean()
+    if (record?.metrics) {
+      usage = { ...DEFAULT_METRICS, ...record.metrics }
+    }
+  }
+
+  const remaining = {}
+  for (const [metricKey, limit] of Object.entries(plan.limits)) {
+    if (limit < 0) {
+      remaining[metricKey] = -1
+    } else {
+      const used = Number(usage[metricKey] || 0)
+      remaining[metricKey] = Math.max(0, limit - used)
+    }
+  }
+
+  return {
+    enforcementEnabled: USAGE_LIMITS_ENFORCED,
+    billingEnabled: false,
+    periodKey,
+    plan,
+    subscription,
+    usage,
+    limits: plan.limits,
+    remaining
+  }
+}
+
+/**
+ * Express middleware hook for future per-endpoint quota enforcement.
+ * Currently operates as a non-blocking pass-through while USAGE_LIMITS_ENFORCED is false.
+ */
+const checkUsageLimit = (metricKey) => async (req, res, next) => {
+  if (!USAGE_LIMITS_ENFORCED) {
+    return next()
+  }
+
+  try {
+    const userId = req.session?.user?.id
+    if (!userId) return res.status(401).json({ message: 'Unauthorized' })
+
+    const planId = req.session?.user?.planId || 'free'
+    const plan = getPlanById(planId)
+    const limit = plan.limits[metricKey]
+
+    if (limit === undefined || limit < 0) {
+      return next()
+    }
+
+    const periodKey = getCurrentPeriodKey()
+    const record = await UsageRecord.findOne({ userId, periodKey }).lean()
+    const used = Number(record?.metrics?.[metricKey] || 0)
+
+    if (used >= limit) {
+      return res.status(402).json({
+        message: `Monthly limit reached for ${metricKey}. Upgrade your plan to continue.`,
+        code: 'USAGE_LIMIT_EXCEEDED',
+        metricKey,
+        used,
+        limit,
+        planId: plan.id
+      })
+    }
+
+    return next()
+  } catch (err) {
+    return next(err)
+  }
+}
+
+/**
+ * Atomic usage counter increment for future metering calls.
+ */
+const recordUsage = async (userId, metricKey, amount = 1) => {
+  if (!userId || !metricKey || !(metricKey in DEFAULT_METRICS)) return null
+  const periodKey = getCurrentPeriodKey()
+  return UsageRecord.findOneAndUpdate(
+    { userId, periodKey },
+    {
+      $inc: { [`metrics.${metricKey}`]: amount },
+      $set: { lastRecordedAt: new Date() }
+    },
+    { upsert: true, new: true }
+  )
+}
+
+module.exports = {
+  getCurrentPeriodKey,
+  getUserEntitlements,
+  checkUsageLimit,
+  recordUsage
+}

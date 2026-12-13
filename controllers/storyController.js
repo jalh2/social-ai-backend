@@ -2,7 +2,6 @@ const crypto = require('crypto')
 const TrackedSource = require('../models/trackedSourceModel')
 const StoryProject = require('../models/storyProjectModel')
 const Script = require('../models/scriptModel')
-const { upsertDefaultSources, ensureDefaultHipHopNiche } = require('../seeds/seedSources')
 const { gatherStoryData, fetchSinglePostByUrl } = require('../services/aggregatorService')
 const { getSuggestedHeadlines } = require('../services/headlineFeedService')
 const { normalizeItem } = require('../utils/normalizeItem')
@@ -46,7 +45,7 @@ const researchTopic = async (req, res) => {
 
   const resolvedNicheId = nicheId && String(nicheId).trim()
     ? String(nicheId).trim()
-    : (await ensureDefaultHipHopNiche())._id
+    : null
 
   const cleanTopic = String(topicPrompt).trim()
   const cleanHandles = (Array.isArray(customHandles) ? customHandles : String(customHandles).split(','))
@@ -75,12 +74,16 @@ const researchTopic = async (req, res) => {
     }
   }
 
-  const existingSourcesCount = await TrackedSource.countDocuments()
-  if (existingSourcesCount === 0) {
-    await upsertDefaultSources()
+  let activeSources = []
+  if (resolvedNicheId) {
+    const userId = req.session?.user?.id || null
+    activeSources = userId
+      ? await TrackedSource.find({ userId, nicheId: resolvedNicheId, isActive: true }).lean()
+      : []
+    if (activeSources.length === 0) {
+      activeSources = await TrackedSource.find({ userId: null, nicheId: resolvedNicheId, isActive: true }).lean()
+    }
   }
-
-  const activeSources = await TrackedSource.find({ nicheId: resolvedNicheId, isActive: true }).lean()
 
   const { items, adapterStatus } = await gatherStoryData({
     topic: cleanTopic,
@@ -108,6 +111,9 @@ const researchTopic = async (req, res) => {
 
 const listStories = async (req, res) => {
   const filter = {}
+  if (req.session?.user?.role !== 'admin' && req.session?.user?.id) {
+    filter.userId = req.session.user.id
+  }
   if (req.query.nicheId && String(req.query.nicheId).trim()) {
     filter.nicheId = String(req.query.nicheId).trim()
   }
@@ -238,6 +244,56 @@ const addManualItem = async (req, res) => {
   return res.status(201).json(item)
 }
 
+const createStoryFromPosts = async (req, res) => {
+  const { topic = '', nicheId = null, posts = [] } = req.body
+  if (!Array.isArray(posts) || posts.length === 0) {
+    return res.status(400).json({ message: 'Select at least 1 post to create a chained story.' })
+  }
+
+  const normalizedItems = posts.slice(0, 20).map((post, idx) => {
+    const base = normalizeItem({
+      platform: post.platform || detectPlatformFromUrl(post.url || ''),
+      id: post.uid || post.url || `post-${Date.now()}-${idx}`,
+      sourceName: post.sourceName || post.authorHandle || 'Tracked Source',
+      authorHandle: post.authorHandle || '',
+      title: post.title || post.text || `Selected Post ${idx + 1}`,
+      text: post.text || post.title || '',
+      thumbnailUrl: post.thumbnailUrl || '',
+      url: post.url || '',
+      publishedAt: post.publishedAt || new Date(),
+      metrics: post.metrics || {},
+      mediaType: post.mediaType || 'article',
+      mediaUrl: post.mediaUrl || '',
+      durationSec: Number(post.durationSec || 0),
+      transcript: post.transcript || '',
+      creatorAvgViews: Number(post.creatorAvgViews || 0),
+      outlierRatio: Number(post.outlierRatio || 0),
+      matchedFrom: 'curated',
+      sourceWeight: 1.5
+    })
+    return {
+      ...base,
+      uid: post.uid || base.uid,
+      selectedForScript: true,
+      excluded: false
+    }
+  })
+
+  const storyTitle = String(topic || normalizedItems[0]?.title || 'Chained Multi-Post Story').trim().slice(0, 180)
+  const platformsUsed = Array.from(new Set(normalizedItems.map(i => i.platform).filter(Boolean)))
+
+  const story = await StoryProject.create({
+    userId: req.session.user.id,
+    nicheId: nicheId || undefined,
+    topicPrompt: storyTitle,
+    platforms: platformsUsed,
+    items: normalizedItems,
+    adapterStatus: []
+  })
+
+  return res.status(201).json(story)
+}
+
 const listHeadlines = async (req, res) => {
   const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1'
   const limit = Math.min(40, Math.max(6, Number(req.query.limit) || 24))
@@ -248,6 +304,7 @@ const listHeadlines = async (req, res) => {
 
 module.exports = {
   researchTopic,
+  createStoryFromPosts,
   listHeadlines,
   listStories,
   getStory,

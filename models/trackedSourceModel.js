@@ -1,6 +1,7 @@
 const mongoose = require('mongoose')
 
 const trackedSourceSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null, index: true },
   nicheId: { type: mongoose.Schema.Types.ObjectId, ref: 'NicheProfile', index: true },
   name: { type: String, required: true, trim: true },
   slug: { type: String, required: true, lowercase: true, trim: true },
@@ -31,6 +32,25 @@ const trackedSourceSchema = new mongoose.Schema({
   isActive: { type: Boolean, default: true }
 }, { timestamps: true })
 
-trackedSourceSchema.index({ nicheId: 1, slug: 1 }, { unique: true })
+trackedSourceSchema.index({ userId: 1, nicheId: 1, slug: 1 }, { unique: true })
 
-module.exports = mongoose.model('TrackedSource', trackedSourceSchema)
+const TrackedSource = mongoose.model('TrackedSource', trackedSourceSchema)
+
+let indexMigrated = false
+const ensurePerUserSourceIndex = async () => {
+  if (indexMigrated) return
+  indexMigrated = true
+  try {
+    const indexes = await TrackedSource.collection.indexes()
+    if (indexes.some(idx => idx.name === 'nicheId_1_slug_1')) {
+      await TrackedSource.collection.dropIndex('nicheId_1_slug_1')
+    }
+    await TrackedSource.collection.createIndex({ userId: 1, nicheId: 1, slug: 1 }, { unique: true })
+  } catch {
+    // Non-blocking: index may already be migrated or collection not yet created
+  }
+}
+
+TrackedSource.ensurePerUserSourceIndex = ensurePerUserSourceIndex
+
+module.exports = TrackedSource

@@ -1,14 +1,18 @@
 const TrackedSource = require('../models/trackedSourceModel')
-const { upsertDefaultSources, ensureDefaultHipHopNiche } = require('../seeds/seedSources')
+const { upsertDefaultSources } = require('../seeds/seedSources')
+const {
+  getSourceFeed,
+  crawlSourceFeed,
+  analyzeSourcePerformance
+} = require('../services/sourceFeedService')
 
 const cleanHandle = (value = '') => String(value).trim().replace(/^@+/, '')
 
-const resolveNicheId = async (rawNicheId) => {
+const resolveNicheId = (rawNicheId) => {
   if (rawNicheId && String(rawNicheId).trim()) {
     return String(rawNicheId).trim()
   }
-  const hipHop = await ensureDefaultHipHopNiche()
-  return hipHop._id
+  return null
 }
 
 const slugify = (value = '') =>
@@ -18,15 +22,51 @@ const slugify = (value = '') =>
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '') || `source-${Date.now()}`
 
-const listSources = async (req, res) => {
-  const existingCount = await TrackedSource.countDocuments()
-  if (existingCount === 0) {
-    await upsertDefaultSources()
-  }
+const ensureUserSourceCopy = async (userId, nicheId) => {
+  if (!userId || !nicheId) return
+  await TrackedSource.ensurePerUserSourceIndex()
 
+  const userExistingCount = await TrackedSource.countDocuments({ userId, nicheId })
+  if (userExistingCount > 0) return
+
+  const sharedTemplates = await TrackedSource.find({ userId: null, nicheId }).lean()
+  if (!sharedTemplates.length) return
+
+  const ops = sharedTemplates.map(tpl => ({
+    updateOne: {
+      filter: { userId, nicheId, slug: tpl.slug },
+      update: {
+        $setOnInsert: {
+          userId,
+          nicheId,
+          name: tpl.name,
+          slug: tpl.slug,
+          category: tpl.category,
+          handles: tpl.handles || {},
+          baselineMetrics: tpl.baselineMetrics || {},
+          weight: tpl.weight ?? 1,
+          isCrossNiche: Boolean(tpl.isCrossNiche),
+          isCustom: Boolean(tpl.isCustom),
+          isActive: tpl.isActive !== false
+        }
+      },
+      upsert: true
+    }
+  }))
+
+  await TrackedSource.bulkWrite(ops, { ordered: false }).catch(() => {})
+}
+
+const listSources = async (req, res) => {
   const { category, platform, q, activeOnly, nicheId } = req.query
-  const resolvedNicheId = await resolveNicheId(nicheId)
-  const filter = { nicheId: resolvedNicheId }
+  const resolvedNicheId = resolveNicheId(nicheId)
+  if (!resolvedNicheId) {
+    return res.json([])
+  }
+  const userId = req.session?.user?.id || null
+  await ensureUserSourceCopy(userId, resolvedNicheId)
+
+  const filter = { nicheId: resolvedNicheId, userId }
 
   if (category && category !== 'all') {
     filter.category = category
@@ -59,12 +99,46 @@ const listSources = async (req, res) => {
 
 const seedSources = async (req, res) => {
   const result = await upsertDefaultSources()
+  const userId = req.session?.user?.id || null
+  if (userId && result?.nicheId) {
+    await TrackedSource.ensurePerUserSourceIndex()
+    const sharedTemplates = await TrackedSource.find({ userId: null, nicheId: result.nicheId }).lean()
+    if (sharedTemplates.length) {
+      const ops = sharedTemplates.map(tpl => ({
+        updateOne: {
+          filter: { userId, nicheId: result.nicheId, slug: tpl.slug },
+          update: {
+            $setOnInsert: {
+              userId,
+              nicheId: result.nicheId,
+              name: tpl.name,
+              slug: tpl.slug,
+              category: tpl.category,
+              handles: tpl.handles || {},
+              baselineMetrics: tpl.baselineMetrics || {},
+              weight: tpl.weight ?? 1,
+              isCrossNiche: Boolean(tpl.isCrossNiche),
+              isCustom: false,
+              isActive: true
+            }
+          },
+          upsert: true
+        }
+      }))
+      await TrackedSource.bulkWrite(ops, { ordered: false }).catch(() => {})
+    }
+  }
   return res.json(result)
 }
 
 const createSource = async (req, res) => {
   const { name, category = 'custom', handles = {}, weight = 1.1, nicheId, isCrossNiche = false } = req.body
-  const resolvedNicheId = await resolveNicheId(nicheId)
+  const resolvedNicheId = resolveNicheId(nicheId)
+  if (!resolvedNicheId) {
+    return res.status(400).json({ message: 'Create and select a niche before adding sources.' })
+  }
+  const userId = req.session?.user?.id || null
+  await TrackedSource.ensurePerUserSourceIndex()
 
   const cleanedHandles = {
     x: cleanHandle(handles.x),
@@ -84,12 +158,13 @@ const createSource = async (req, res) => {
   }
 
   let slug = slugify(displayName)
-  const collision = await TrackedSource.findOne({ nicheId: resolvedNicheId, slug })
+  const collision = await TrackedSource.findOne({ userId, nicheId: resolvedNicheId, slug })
   if (collision) {
     slug = `${slug}-${Date.now().toString().slice(-4)}`
   }
 
   const created = await TrackedSource.create({
+    userId,
     nicheId: resolvedNicheId,
     name: displayName,
     slug,
@@ -106,7 +181,8 @@ const createSource = async (req, res) => {
 
 const updateSource = async (req, res) => {
   const { id } = req.params
-  const source = await TrackedSource.findById(id)
+  const userId = req.session?.user?.id || null
+  const source = await TrackedSource.findOne({ _id: id, userId })
   if (!source) return res.status(404).json({ message: 'Source not found' })
 
   if (typeof req.body.isActive === 'boolean') source.isActive = req.body.isActive
@@ -135,7 +211,8 @@ const updateSource = async (req, res) => {
 
 const deleteSource = async (req, res) => {
   const { id } = req.params
-  const deleted = await TrackedSource.findByIdAndDelete(id)
+  const userId = req.session?.user?.id || null
+  const deleted = await TrackedSource.findOneAndDelete({ _id: id, userId })
   if (!deleted) return res.status(404).json({ message: 'Source not found' })
   return res.json({ deleted: true, id })
 }
@@ -145,13 +222,56 @@ const bulkToggleSources = async (req, res) => {
   if (typeof isActive !== 'boolean') {
     return res.status(400).json({ message: 'isActive boolean is required' })
   }
-  const resolvedNicheId = await resolveNicheId(nicheId)
-  const filter = { nicheId: resolvedNicheId }
+  const resolvedNicheId = resolveNicheId(nicheId)
+  if (!resolvedNicheId) {
+    return res.status(400).json({ message: 'Select a niche first.' })
+  }
+  const userId = req.session?.user?.id || null
+  const filter = { userId, nicheId: resolvedNicheId }
   if (category && category !== 'all') {
     filter.category = category
   }
   const result = await TrackedSource.updateMany(filter, { $set: { isActive } })
   return res.json({ modifiedCount: result.modifiedCount })
+}
+
+const getSourceFeedHandler = async (req, res) => {
+  const userId = req.session?.user?.id || null
+  const source = await TrackedSource.findOne({ _id: req.params.id, userId }).lean()
+  if (!source) return res.status(404).json({ message: 'Source not found' })
+
+  const platform = String(req.query.platform || '').trim().toLowerCase()
+  const data = await getSourceFeed(source, platform)
+  return res.json(data)
+}
+
+const crawlSourceFeedHandler = async (req, res) => {
+  const userId = req.session?.user?.id || null
+  const source = await TrackedSource.findOne({ _id: req.params.id, userId }).lean()
+  if (!source) return res.status(404).json({ message: 'Source not found' })
+
+  const platform = String(req.body?.platform || '').trim().toLowerCase()
+  const limit = Number(req.body?.limit) || 14
+  try {
+    const data = await crawlSourceFeed(source, platform, { limit })
+    return res.json(data)
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({ message: err.message || 'Failed to crawl source feed.' })
+  }
+}
+
+const analyzeSourcePerformanceHandler = async (req, res) => {
+  const userId = req.session?.user?.id || null
+  const source = await TrackedSource.findOne({ _id: req.params.id, userId }).lean()
+  if (!source) return res.status(404).json({ message: 'Source not found' })
+
+  const platform = String(req.body?.platform || '').trim().toLowerCase()
+  try {
+    const data = await analyzeSourcePerformance(source, platform)
+    return res.json(data)
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({ message: err.message || 'Failed to analyze source performance.' })
+  }
 }
 
 module.exports = {
@@ -160,5 +280,8 @@ module.exports = {
   createSource,
   updateSource,
   deleteSource,
-  bulkToggleSources
+  bulkToggleSources,
+  getSourceFeedHandler,
+  crawlSourceFeedHandler,
+  analyzeSourcePerformanceHandler
 }

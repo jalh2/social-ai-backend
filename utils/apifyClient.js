@@ -1,3 +1,5 @@
+const { recordApifyUsage } = require('../services/usageTrackerService')
+
 const APIFY_BASE_URL = 'https://api.apify.com/v2'
 
 const DEFAULT_ACTORS = {
@@ -139,7 +141,12 @@ const runActorSync = async (actorId, input = {}, options = {}) => {
     }
 
     const data = await res.json()
-    return Array.isArray(data) ? data : []
+    const items = Array.isArray(data) ? data : []
+    recordApifyUsage({
+      actorId,
+      itemCount: items.length
+    })
+    return items
   } catch (err) {
     if (err.name === 'AbortError') {
       throw createApifyError(
@@ -185,7 +192,12 @@ const fetchDatasetItems = async (datasetId, options = {}) => {
       throw await parseHttpError(res, `dataset:${datasetId}`)
     }
     const data = await res.json()
-    return Array.isArray(data) ? data : []
+    const items = Array.isArray(data) ? data : []
+    recordApifyUsage({
+      actorId,
+      itemCount: items.length
+    })
+    return items
   } catch (err) {
     if (err.name === 'AbortError') {
       throw createApifyError('Apify dataset fetch timed out', 'APIFY_TIMEOUT', 408)

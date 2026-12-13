@@ -1,7 +1,13 @@
 const NicheProfile = require('../models/nicheProfileModel')
 const TrackedSource = require('../models/trackedSourceModel')
-const { ensureDefaultHipHopNiche } = require('../seeds/seedSources')
 const { discoverAndSeedNicheSources } = require('../services/nicheDiscoveryService')
+const { invalidateHeadlineCache } = require('../services/headlineFeedService')
+
+const canAccessNiche = (niche, sessionUser) => {
+  if (!niche || !sessionUser) return false
+  if (sessionUser.role === 'admin') return true
+  return String(niche.userId || '') === String(sessionUser.id || '')
+}
 
 const slugify = (value = '') =>
   String(value || '')
@@ -21,18 +27,36 @@ const parseStringList = (input) => {
 }
 
 const listNiches = async (req, res) => {
-  await ensureDefaultHipHopNiche()
-  const niches = await NicheProfile.find({ isActive: true })
+  const userId = req.session?.user?.id || null
+  const isAdmin = req.session?.user?.role === 'admin'
+  const query = isAdmin
+    ? { isActive: true, $or: [{ userId }, { userId: null }] }
+    : { isActive: true, userId }
+
+  const niches = await NicheProfile.find(query)
     .sort({ isBuiltIn: -1, createdAt: 1 })
     .lean()
 
-  const counts = await TrackedSource.aggregate([
-    { $group: { _id: '$nicheId', total: { $sum: 1 }, active: { $sum: { $cond: ['$isActive', 1, 0] } } } }
+  const mongoose = require('mongoose')
+  const userObjId = userId && mongoose.Types.ObjectId.isValid(userId) ? new mongoose.Types.ObjectId(userId) : null
+
+  const [userCounts, templateCounts] = await Promise.all([
+    userObjId
+      ? TrackedSource.aggregate([
+          { $match: { userId: userObjId } },
+          { $group: { _id: '$nicheId', total: { $sum: 1 }, active: { $sum: { $cond: ['$isActive', 1, 0] } } } }
+        ])
+      : Promise.resolve([]),
+    TrackedSource.aggregate([
+      { $match: { userId: null } },
+      { $group: { _id: '$nicheId', total: { $sum: 1 }, active: { $sum: { $cond: ['$isActive', 1, 0] } } } }
+    ])
   ])
-  const countMap = new Map(counts.map(c => [String(c._id), { total: c.total, active: c.active }]))
+  const userCountMap = new Map(userCounts.map(c => [String(c._id), { total: c.total, active: c.active }]))
+  const templateCountMap = new Map(templateCounts.map(c => [String(c._id), { total: c.total, active: c.active }]))
 
   const formatted = niches.map(n => {
-    const stat = countMap.get(String(n._id)) || { total: 0, active: 0 }
+    const stat = userCountMap.get(String(n._id)) || templateCountMap.get(String(n._id)) || { total: 0, active: 0 }
     return {
       ...n,
       sourceCount: stat.total,
@@ -91,13 +115,13 @@ const createNiche = async (req, res) => {
 
   if (autoDiscover !== false) {
     try {
-      discovery = await discoverAndSeedNicheSources(niche)
+      discovery = await discoverAndSeedNicheSources(niche, { userId: req.session?.user?.id || null })
     } catch (err) {
       discoveryWarning = err.message || 'Auto-discovery failed; you can retry from Sources Manager.'
     }
   }
 
-  const sourceCount = await TrackedSource.countDocuments({ nicheId: niche._id })
+  const sourceCount = await TrackedSource.countDocuments({ nicheId: niche._id, userId: req.session?.user?.id || null })
 
   return res.status(201).json({
     niche: {
@@ -112,7 +136,9 @@ const createNiche = async (req, res) => {
 
 const updateNiche = async (req, res) => {
   const niche = await NicheProfile.findById(req.params.id)
-  if (!niche) return res.status(404).json({ message: 'Niche not found.' })
+  if (!niche || !canAccessNiche(niche, req.session?.user)) {
+    return res.status(404).json({ message: 'Niche not found.' })
+  }
 
   if (typeof req.body.name === 'string' && req.body.name.trim()) niche.name = req.body.name.trim()
   if (typeof req.body.description === 'string') niche.description = req.body.description.trim()
@@ -135,39 +161,56 @@ const updateNiche = async (req, res) => {
   }
 
   await niche.save()
-  const sourceCount = await TrackedSource.countDocuments({ nicheId: niche._id })
+  invalidateHeadlineCache(niche._id)
+
+  if (req.body.rediscover === true) {
+    try {
+      await discoverAndSeedNicheSources(niche, { forceRefresh: true, userId: req.session?.user?.id || null })
+    } catch {
+      // Non-blocking: still return updated niche settings
+    }
+  }
+
+  const userId = req.session?.user?.id || null
+  const sourceCount = await TrackedSource.countDocuments({ nicheId: niche._id, userId })
   return res.json({
     ...niche.toObject(),
     sourceCount,
-    activeSourceCount: await TrackedSource.countDocuments({ nicheId: niche._id, isActive: true })
+    activeSourceCount: await TrackedSource.countDocuments({ nicheId: niche._id, userId, isActive: true })
   })
 }
 
 const deleteNiche = async (req, res) => {
   const niche = await NicheProfile.findById(req.params.id)
-  if (!niche) return res.status(404).json({ message: 'Niche not found.' })
+  if (!niche || !canAccessNiche(niche, req.session?.user)) {
+    return res.status(404).json({ message: 'Niche not found.' })
+  }
   if (niche.isBuiltIn) {
     return res.status(400).json({ message: 'Built-in default niche cannot be deleted.' })
   }
 
-  await TrackedSource.deleteMany({ nicheId: niche._id })
+  await TrackedSource.deleteMany({ nicheId: niche._id, userId: niche.userId || req.session?.user?.id || null })
   await NicheProfile.findByIdAndDelete(niche._id)
   return res.json({ deleted: true, id: req.params.id })
 }
 
 const discoverNicheSources = async (req, res) => {
   const niche = await NicheProfile.findById(req.params.id)
-  if (!niche) return res.status(404).json({ message: 'Niche not found.' })
+  if (!niche || !canAccessNiche(niche, req.session?.user)) {
+    return res.status(404).json({ message: 'Niche not found.' })
+  }
 
-  const targetCount = Math.min(50, Math.max(10, Number(req.body?.targetCount) || 30))
-  const discovery = await discoverAndSeedNicheSources(niche, { targetCount })
-  const sourceCount = await TrackedSource.countDocuments({ nicheId: niche._id })
+  const targetCount = Math.min(80, Math.max(15, Number(req.body?.targetCount) || 60))
+  const forceRefresh = Boolean(req.body?.forceRefresh)
+  const userId = req.session?.user?.id || null
+  const discovery = await discoverAndSeedNicheSources(niche, { targetCount, forceRefresh, userId })
+  const sourceCount = await TrackedSource.countDocuments({ nicheId: niche._id, userId })
 
   return res.json({
     niche: {
       ...niche.toObject(),
       sourceCount,
-      activeSourceCount: await TrackedSource.countDocuments({ nicheId: niche._id, isActive: true })
+      activeSourceCount: await TrackedSource.countDocuments({ nicheId: niche._id, userId, isActive: true })
     },
     discovery
   })

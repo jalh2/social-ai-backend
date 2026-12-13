@@ -2,7 +2,6 @@ const Parser = require('rss-parser')
 const crypto = require('crypto')
 const NicheProfile = require('../models/nicheProfileModel')
 const TrackedSource = require('../models/trackedSourceModel')
-const { upsertDefaultSources, ensureDefaultHipHopNiche } = require('../seeds/seedSources')
 const { stripHtml, safeDate } = require('../utils/normalizeItem')
 const { scoreConflict } = require('../utils/conflictScorer')
 
@@ -73,6 +72,12 @@ const PURE_HIPHOP_DOMAINS = new Set([
 ])
 
 const CONFLICT_QUERY_TERMS = '(beef OR diss OR feud OR slams OR blasts OR "calls out" OR "claps back" OR exposed OR lawsuit OR sued OR arrested OR indicted OR backlash OR controversy OR scandal OR accuses OR fight OR brawl)'
+const GENERAL_TREND_QUERY_TERMS = '(breakthrough OR launch OR announced OR trend OR strategy OR "case study" OR update OR growth OR guide OR viral OR record OR new)'
+
+const invalidateHeadlineCache = (nicheId) => {
+  if (!nicheId) return
+  cacheByNiche.delete(String(nicheId))
+}
 
 const formatOrTerms = (terms = []) => {
   const cleaned = terms.map(t => String(t || '').trim()).filter(Boolean).slice(0, 16)
@@ -84,7 +89,8 @@ const fetchScopedGoogleHeadlines = async (domainSources, niche) => {
   const domainMap = new Map()
   domainSources.forEach(s => domainMap.set(s.handles.domain.toLowerCase(), s))
 
-  const angleTermsExpr = formatOrTerms(niche?.angleQueryTerms) || CONFLICT_QUERY_TERMS
+  const defaultTerms = niche?.strictConflictFilter ? CONFLICT_QUERY_TERMS : GENERAL_TREND_QUERY_TERMS
+  const angleTermsExpr = formatOrTerms(niche?.angleQueryTerms) || defaultTerms
   const nicheKeywordsExpr = formatOrTerms(niche?.keywords?.length ? niche.keywords : [niche?.name || 'news'])
 
   const queries = []
@@ -146,18 +152,27 @@ const fetchScopedGoogleHeadlines = async (domainSources, niche) => {
 }
 
 const getSuggestedHeadlines = async ({ nicheId = null, forceRefresh = false, limit = 24 } = {}) => {
-  const count = await TrackedSource.countDocuments()
-  if (count === 0) {
-    await upsertDefaultSources()
+  if (!nicheId) {
+    return {
+      nicheId: null,
+      nicheName: '',
+      headlines: [],
+      sourcesChecked: 0,
+      fetchedAt: new Date().toISOString(),
+      fromCache: false
+    }
   }
 
-  let niche = null
-  if (nicheId) {
-    niche = await NicheProfile.findById(nicheId).lean()
-  }
+  const niche = await NicheProfile.findById(nicheId).lean()
   if (!niche) {
-    const defaultNiche = await ensureDefaultHipHopNiche()
-    niche = defaultNiche.toObject ? defaultNiche.toObject() : defaultNiche
+    return {
+      nicheId: null,
+      nicheName: '',
+      headlines: [],
+      sourcesChecked: 0,
+      fetchedAt: new Date().toISOString(),
+      fromCache: false
+    }
   }
 
   const cacheKey = String(niche._id)
@@ -166,7 +181,12 @@ const getSuggestedHeadlines = async ({ nicheId = null, forceRefresh = false, lim
     return { ...cached.data, fromCache: true }
   }
 
-  const activeSources = await TrackedSource.find({ nicheId: niche._id, isActive: true }).lean()
+  let activeSources = niche.userId
+    ? await TrackedSource.find({ userId: niche.userId, nicheId: niche._id, isActive: true }).lean()
+    : []
+  if (activeSources.length === 0) {
+    activeSources = await TrackedSource.find({ nicheId: niche._id, isActive: true }).lean()
+  }
   const rssSources = activeSources.filter(s => s.handles?.rssUrl).slice(0, 8)
   const domainSources = activeSources.filter(s => s.handles?.domain)
 
@@ -186,13 +206,14 @@ const getSuggestedHeadlines = async ({ nicheId = null, forceRefresh = false, lim
     ...scoreConflict(item.title, item.snippet)
   }))
 
-  // Strictly filter to conflict stories only for niches with strictConflictFilter enabled (e.g. Hip-Hop)
   const scored = niche.strictConflictFilter
     ? allScored.filter(item => item.hasConflict)
     : allScored
 
   scored.sort((a, b) => {
-    if (b.conflictScore !== a.conflictScore) return b.conflictScore - a.conflictScore
+    if (niche.strictConflictFilter && b.conflictScore !== a.conflictScore) {
+      return b.conflictScore - a.conflictScore
+    }
     return new Date(b.publishedAt) - new Date(a.publishedAt)
   })
 
@@ -233,4 +254,4 @@ const getSuggestedHeadlines = async ({ nicheId = null, forceRefresh = false, lim
   return { ...result, fromCache: false }
 }
 
-module.exports = { getSuggestedHeadlines }
+module.exports = { getSuggestedHeadlines, invalidateHeadlineCache }

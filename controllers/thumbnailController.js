@@ -234,7 +234,7 @@ const generateStyleMatch = async (req, res) => {
   }
 
   if (kitIds.length > 0 && creatorAssets.length < 3) {
-    const kit = await CreatorKit.findOne({ userId: req.user._id }).lean()
+    const kit = await CreatorKit.findOne({ userId: req.session.user.id }).lean()
     if (kit && Array.isArray(kit.headshots)) {
       for (const hid of kitIds) {
         if (creatorAssets.length >= 3) break
@@ -276,7 +276,7 @@ const suggestHooks = async (req, res) => {
     scriptId,
     viralScriptId,
     topic,
-    userId: req.user._id
+    userId: req.session.user.id
   })
   return res.json(result)
 }

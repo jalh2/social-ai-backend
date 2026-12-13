@@ -39,6 +39,11 @@ const scriptSchema = new mongoose.Schema({
     enum: ['long_form', 'shorts'],
     default: 'long_form'
   },
+  contentFormat: {
+    type: String,
+    enum: ['short_form', 'long_form'],
+    default: 'long_form'
+  },
   tone: { type: String, default: 'editorial_commentary' },
   creatorAngle: { type: String, default: '' },
   providerUsed: { type: String, default: '' },
