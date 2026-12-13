@@ -15,7 +15,7 @@ const clipRoutes = require('./routes/clipRoutes')
 const thumbnailRoutes = require('./routes/thumbnailRoutes')
 const creatorKitRoutes = require('./routes/creatorKitRoutes')
 const usageRoutes = require('./routes/usageRoutes')
-const { autoLoginAdmin } = require('./middleware/auth')
+const { autoLoginAdmin, attachTokenUser } = require('./middleware/auth')
 const { notFound, errorHandler } = require('./middleware/errorMiddleware')
 
 connectDB()
@@ -51,6 +51,7 @@ app.use('/uploads', express.static(path.join(__dirname, 'uploads'), {
 const sessionSecret = process.env.SESSION_SECRET || 'change_me_social_ai'
 app.use(session({
   secret: sessionSecret,
+  proxy: true,
   resave: false,
   saveUninitialized: false,
   store: MongoStore.create({
@@ -66,6 +67,7 @@ app.use(session({
 }))
 
 app.use(autoLoginAdmin)
+app.use(attachTokenUser)
 
 app.get('/', (req, res) => {
   res.json({ status: 'ok', service: 'social-ai-backend' })

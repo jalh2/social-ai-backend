@@ -1,4 +1,5 @@
 const User = require('../models/userModel')
+const { extractTokenFromRequest, verifyAuthToken } = require('../utils/authToken')
 
 const FALLBACK_ADMIN = {
   id: '000000000000000000000001',
@@ -43,22 +44,51 @@ const autoLoginAdmin = async (req, res, next) => {
   return next()
 }
 
-const requireAuth = (req, res, next) => {
+const attachTokenUser = (req, res, next) => {
   if (req.session && req.session.user && req.session.user.id) {
     req.user = { ...req.session.user, _id: req.session.user.id }
+    return next()
+  }
+
+  const token = extractTokenFromRequest(req)
+  if (!token) return next()
+
+  const decoded = verifyAuthToken(token)
+  if (!decoded || !decoded.id) return next()
+
+  req.user = { ...decoded, _id: decoded.id }
+  if (req.session) {
+    // Non-enumerable so express-session does not persist empty sessions to MongoDB on every Bearer request
+    Object.defineProperty(req.session, 'user', {
+      value: decoded,
+      enumerable: false,
+      writable: true,
+      configurable: true
+    })
+  } else {
+    req.session = { user: decoded }
+  }
+  return next()
+}
+
+const requireAuth = (req, res, next) => {
+  const currentUser = (req.session && req.session.user) || req.user
+  if (currentUser && currentUser.id) {
+    req.user = { ...currentUser, _id: currentUser.id }
     return next()
   }
   return res.status(401).json({ message: 'Unauthorized' })
 }
 
 const requireRole = roles => (req, res, next) => {
-  if (!(req.session && req.session.user && req.session.user.role)) {
+  const currentUser = (req.session && req.session.user) || req.user
+  if (!(currentUser && currentUser.role)) {
     return res.status(401).json({ message: 'Unauthorized' })
   }
-  if (!roles.includes(req.session.user.role)) {
+  if (!roles.includes(currentUser.role)) {
     return res.status(403).json({ message: 'Forbidden' })
   }
   return next()
 }
 
-module.exports = { autoLoginAdmin, requireAuth, requireRole }
+module.exports = { autoLoginAdmin, attachTokenUser, requireAuth, requireRole }

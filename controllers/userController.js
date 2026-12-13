@@ -1,6 +1,7 @@
 const crypto = require('crypto')
 const User = require('../models/userModel')
 const { hashPassword, comparePassword } = require('../utils/encryption')
+const { signAuthToken } = require('../utils/authToken')
 const { PLANS } = require('../config/plans')
 const { getUserEntitlements } = require('../middleware/usageGuard')
 
@@ -78,7 +79,7 @@ const register = async (req, res) => {
 
   const payload = toSessionUser(user)
   req.session.user = payload
-  return res.status(201).json(payload)
+  return res.status(201).json({ ...payload, token: signAuthToken(payload) })
 }
 
 const login = async (req, res) => {
@@ -111,7 +112,7 @@ const login = async (req, res) => {
 
   const payload = toSessionUser(user)
   req.session.user = payload
-  return res.json(payload)
+  return res.json({ ...payload, token: signAuthToken(payload) })
 }
 
 const verifyGoogleToken = async ({ credential, accessToken }) => {
@@ -214,7 +215,7 @@ const googleAuth = async (req, res) => {
 
   const payload = toSessionUser(user)
   req.session.user = payload
-  return res.json(payload)
+  return res.json({ ...payload, token: signAuthToken(payload) })
 }
 
 const logout = (req, res) => {
@@ -234,14 +235,16 @@ const me = async (req, res) => {
     const user = await User.findById(req.session.user.id)
     if (user && user.isActive) {
       const payload = toSessionUser(user)
-      req.session.user = payload
-      return res.json(payload)
+      if (Object.prototype.propertyIsEnumerable.call(req.session, 'user')) {
+        req.session.user = payload
+      }
+      return res.json({ ...payload, token: signAuthToken(payload) })
     }
   } catch {
     // Fall back to session object if fallback dev ID is used
   }
 
-  return res.json(req.session.user)
+  return res.json({ ...req.session.user, token: signAuthToken(req.session.user) })
 }
 
 const updateProfile = async (req, res) => {
@@ -270,7 +273,7 @@ const updateProfile = async (req, res) => {
   await user.save()
   const payload = toSessionUser(user)
   req.session.user = payload
-  return res.json(payload)
+  return res.json({ ...payload, token: signAuthToken(payload) })
 }
 
 const getEntitlements = async (req, res) => {
