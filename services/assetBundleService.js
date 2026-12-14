@@ -2,13 +2,16 @@ const path = require('path')
 const fs = require('fs')
 const archiver = require('archiver')
 const DownloadedClip = require('../models/downloadedClipModel')
+const StoryProject = require('../models/storyProjectModel')
+const { normalizeMediaSourceUrl, mapWithConcurrency } = require('../utils/handleValidator')
 const {
+  CLIPS_DIR,
   isAllowedMediaUrl,
+  isSafePublicImageUrl,
   detectMediaPlatform,
   downloadClip
 } = require('../adapters/mediaDownloader')
 
-const CLIPS_DIR = path.join(__dirname, '..', 'uploads', 'clips')
 const BUNDLES_DIR = path.join(__dirname, '..', 'uploads', 'script-bundles')
 
 const slugify = (str = 'asset', maxLen = 48) =>
@@ -75,6 +78,18 @@ const buildOverlayTextCards = (script) => {
   return lines.join('\n')
 }
 
+const looksLikeExplicitVideoUrl = (rawUrl = '') => {
+  const lower = String(rawUrl || '').toLowerCase()
+  return (
+    lower.includes('youtube.com/watch') ||
+    lower.includes('youtube.com/shorts') ||
+    lower.includes('youtu.be/') ||
+    lower.includes('tiktok.com/') ||
+    lower.includes('/reel/') ||
+    lower.includes('fb.watch')
+  )
+}
+
 const prepareScriptAssetsFolder = async ({ script, userId }) => {
   const folderName = `${slugify(script.title, 44)}-assets`
   const bundleDir = path.join(BUNDLES_DIR, folderName)
@@ -84,82 +99,168 @@ const prepareScriptAssetsFolder = async ({ script, userId }) => {
   fs.writeFileSync(path.join(bundleDir, '00-SCRIPT.md'), buildScriptMarkdown(script), 'utf8')
   fs.writeFileSync(path.join(bundleDir, '00-OVERLAY-TEXT-CARDS.txt'), buildOverlayTextCards(script), 'utf8')
 
-  // 2. Collect unique downloadable media URLs across all beats
-  const seenUrls = new Set()
+  // Load StoryProject items so beat assets inherit scraped mediaUrl, thumbnailUrl, and mediaType
+  const storyByUid = new Map()
+  const storyByUrl = new Map()
+  if (script.storyId) {
+    const story = await StoryProject.findById(script.storyId).select('items').lean().catch(() => null)
+    for (const item of (story?.items || [])) {
+      if (item.uid) storyByUid.set(item.uid, item)
+      const norm = normalizeMediaSourceUrl(item.url)
+      if (norm) storyByUrl.set(norm, item)
+    }
+  }
+
+  // 2. Collect unique downloadable media assets across all beats
+  const seenKeys = new Set()
   const downloadQueue = []
+  const skippedCitations = []
 
   ;(script.beats || []).forEach(beat => {
     ;(beat.assets || []).forEach((asset, assetIdx) => {
-      const candidateUrl = (asset.sourceUrl || '').trim()
-      if (!candidateUrl || !isAllowedMediaUrl(candidateUrl)) return
-      if (seenUrls.has(candidateUrl)) return
-      seenUrls.add(candidateUrl)
+      const candidateUrl = String(asset.sourceUrl || '').trim()
+      const matchedItem =
+        (asset.sourceUid && storyByUid.get(asset.sourceUid)) ||
+        (candidateUrl && storyByUrl.get(normalizeMediaSourceUrl(candidateUrl))) ||
+        null
 
-      const platform = detectMediaPlatform(candidateUrl)
-      const descriptiveName = `beat-${pad2(beat.beatNumber)}-${slugify(beat.heading, 38)}-${platform}.mp4`
+      const effectiveUrl = candidateUrl || matchedItem?.url || ''
+      if (!effectiveUrl) return
+
+      const normalizedUrl = normalizeMediaSourceUrl(effectiveUrl)
+      const itemMediaType = String(matchedItem?.mediaType || '').toLowerCase()
+      const directMediaUrl = matchedItem?.mediaUrl || ''
+      const thumbnailUrl = matchedItem?.thumbnailUrl || ''
+      const wantsImage = asset.tag === 'IMAGE' || itemMediaType === 'image' || itemMediaType === 'carousel'
+
+      // Skip pure text/article citations so yt-dlp doesn't fail on text tweets or web links
+      if (itemMediaType === 'article' && !looksLikeExplicitVideoUrl(effectiveUrl)) {
+        if (asset.tag === 'IMAGE' && thumbnailUrl && isSafePublicImageUrl(thumbnailUrl)) {
+          // Allow downloading the article's featured image when explicitly tagged [IMAGE]
+        } else {
+          skippedCitations.push({
+            beatNumber: beat.beatNumber,
+            beatHeading: beat.heading,
+            sourceUrl: effectiveUrl,
+            status: 'citation_only'
+          })
+          return
+        }
+      }
+
+      if (!isAllowedMediaUrl(effectiveUrl) && !(wantsImage && isSafePublicImageUrl(thumbnailUrl || effectiveUrl))) {
+        return
+      }
+
+      const dedupKey = `${normalizedUrl || effectiveUrl}::${wantsImage ? 'img' : 'vid'}`
+      if (seenKeys.has(dedupKey)) return
+      seenKeys.add(dedupKey)
+
+      const platform = detectMediaPlatform(effectiveUrl || directMediaUrl)
+      const baseDescriptive = `beat-${pad2(beat.beatNumber)}-${slugify(beat.heading, 38)}-${platform}`
+
       downloadQueue.push({
         beatNumber: beat.beatNumber,
         beatHeading: beat.heading,
         assetIndex: assetIdx,
-        sourceUid: asset.sourceUid || '',
-        sourceUrl: candidateUrl,
+        assetTag: asset.tag,
+        sourceUid: asset.sourceUid || matchedItem?.uid || '',
+        sourceUrl: effectiveUrl,
+        normalizedUrl,
+        directMediaUrl,
+        thumbnailUrl,
+        mediaType: itemMediaType,
+        preferImage: wantsImage,
         platform,
-        descriptiveName
+        baseDescriptive
       })
     })
   })
 
-  // 3. Download (or reuse already downloaded) clips into the shared script folder
-  const downloadedResults = []
-
-  for (const job of downloadQueue) {
+  // 3. Download (or reuse already downloaded) assets with bounded concurrency (3 parallel workers)
+  const downloadedResults = await mapWithConcurrency(downloadQueue, 3, async (job) => {
     try {
-      let existing = await DownloadedClip.findOne({ sourceUrl: job.sourceUrl, status: 'ready' })
+      let existing = await DownloadedClip.findOne({
+        $or: [
+          ...(job.normalizedUrl ? [{ normalizedUrl: job.normalizedUrl }] : []),
+          { sourceUrl: job.sourceUrl }
+        ],
+        status: 'ready'
+      }).sort({ updatedAt: -1 })
+
       let sourceFilePath = existing?.fileName ? path.join(CLIPS_DIR, path.basename(existing.fileName)) : ''
 
       if (!sourceFilePath || !fs.existsSync(sourceFilePath)) {
         const result = await downloadClip({
           url: job.sourceUrl,
-          title: `beat-${pad2(job.beatNumber)}-${job.beatHeading}`
+          title: `beat-${pad2(job.beatNumber)}-${job.beatHeading}`,
+          directMediaUrl: job.directMediaUrl,
+          thumbnailUrl: job.thumbnailUrl,
+          mediaType: job.mediaType,
+          preferImage: job.preferImage,
+          allowImageFallback: true
         })
-        existing = await DownloadedClip.create({
-          storyId: script.storyId,
-          userId,
-          sourceUid: job.sourceUid,
-          sourceUrl: job.sourceUrl,
-          platform: job.platform,
-          title: `Beat ${job.beatNumber}: ${job.beatHeading}`.slice(0, 180),
-          fileName: result.fileName,
-          localUrl: result.localUrl,
-          fileSizeBytes: result.fileSizeBytes,
-          status: 'ready'
-        })
+
+        if (existing) {
+          existing.fileName = result.fileName
+          existing.localUrl = result.localUrl
+          existing.fileSizeBytes = result.fileSizeBytes
+          existing.assetKind = result.assetKind || 'video'
+          existing.mimeType = result.mimeType || 'video/mp4'
+          existing.status = 'ready'
+          existing.error = ''
+          await existing.save()
+        } else {
+          existing = await DownloadedClip.create({
+            storyId: script.storyId,
+            userId,
+            sourceUid: job.sourceUid,
+            sourceUrl: job.sourceUrl,
+            normalizedUrl: job.normalizedUrl,
+            directMediaUrl: job.directMediaUrl,
+            thumbnailUrl: job.thumbnailUrl,
+            mediaType: job.mediaType,
+            platform: job.platform,
+            assetKind: result.assetKind || 'video',
+            mimeType: result.mimeType || 'video/mp4',
+            title: `Beat ${job.beatNumber}: ${job.beatHeading}`.slice(0, 180),
+            fileName: result.fileName,
+            localUrl: result.localUrl,
+            fileSizeBytes: result.fileSizeBytes,
+            status: 'ready'
+          })
+        }
         sourceFilePath = path.join(CLIPS_DIR, path.basename(result.fileName))
       }
 
-      const destPath = path.join(bundleDir, job.descriptiveName)
+      const actualExt = path.extname(sourceFilePath) || (existing?.assetKind === 'image' ? '.jpg' : '.mp4')
+      const descriptiveName = `${job.baseDescriptive}${actualExt}`
+      const destPath = path.join(bundleDir, descriptiveName)
       fs.copyFileSync(sourceFilePath, destPath)
 
-      downloadedResults.push({
+      return {
         beatNumber: job.beatNumber,
         beatHeading: job.beatHeading,
-        fileName: job.descriptiveName,
+        fileName: descriptiveName,
+        assetKind: existing?.assetKind || (actualExt === '.jpg' ? 'image' : 'video'),
         platform: job.platform,
         sourceUrl: job.sourceUrl,
         status: 'downloaded'
-      })
+      }
     } catch (err) {
-      downloadedResults.push({
+      return {
         beatNumber: job.beatNumber,
         beatHeading: job.beatHeading,
-        fileName: job.descriptiveName,
+        fileName: `${job.baseDescriptive}${job.preferImage ? '.jpg' : '.mp4'}`,
         platform: job.platform,
         sourceUrl: job.sourceUrl,
         status: 'failed',
         error: err.message || 'Download failed'
-      })
+      }
     }
-  }
+  })
+
+  const allClipRecords = [...downloadedResults, ...skippedCitations]
 
   // 4. Write manifest JSON summarizing every beat, asset, and clip filename
   const manifest = {
@@ -168,7 +269,7 @@ const prepareScriptAssetsFolder = async ({ script, userId }) => {
     topicMeta: script.topicMeta,
     generatedAt: new Date().toISOString(),
     folderName,
-    clips: downloadedResults,
+    clips: allClipRecords,
     beats: (script.beats || []).map(b => ({
       beatNumber: b.beatNumber,
       heading: b.heading,
@@ -178,7 +279,7 @@ const prepareScriptAssetsFolder = async ({ script, userId }) => {
   }
   fs.writeFileSync(path.join(bundleDir, '00-ASSETS-MANIFEST.json'), JSON.stringify(manifest, null, 2), 'utf8')
 
-  return { folderName, bundleDir, clips: downloadedResults }
+  return { folderName, bundleDir, clips: allClipRecords }
 }
 
 const streamFolderAsZip = (res, bundleDir, folderName) => {

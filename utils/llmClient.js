@@ -44,7 +44,7 @@ const toGeminiSchema = (schema) => {
   return out
 }
 
-const generateStructuredJson = async ({ systemPrompt, userPrompt, jsonSchema, schemaName = 'script_response' }) => {
+const generateStructuredJson = async ({ systemPrompt, userPrompt, jsonSchema, schemaName = 'script_response', temperature = 0.7 }) => {
   const { provider, apiKey, model } = resolveProvider()
 
   if (!provider || !apiKey) {
@@ -66,7 +66,7 @@ const generateStructuredJson = async ({ systemPrompt, userPrompt, jsonSchema, sc
         }
       ],
       generationConfig: {
-        temperature: 0.7,
+        temperature: Number.isFinite(Number(temperature)) ? Number(temperature) : 0.7,
         responseMimeType: 'application/json',
         responseSchema: toGeminiSchema(jsonSchema)
       }
@@ -115,7 +115,7 @@ const generateStructuredJson = async ({ systemPrompt, userPrompt, jsonSchema, sc
     },
     body: JSON.stringify({
       model,
-      temperature: 0.7,
+      temperature: Number.isFinite(Number(temperature)) ? Number(temperature) : 0.7,
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt }

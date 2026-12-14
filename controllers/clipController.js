@@ -1,63 +1,263 @@
 const path = require('path')
 const fs = require('fs')
 const DownloadedClip = require('../models/downloadedClipModel')
+const StoryProject = require('../models/storyProjectModel')
+const { normalizeMediaSourceUrl } = require('../utils/handleValidator')
 const {
+  CLIPS_DIR,
   isAllowedMediaUrl,
+  isSafePublicImageUrl,
   detectMediaPlatform,
   downloadClip,
   deleteLocalClipFile
 } = require('../adapters/mediaDownloader')
 
-const CLIPS_DIR = path.join(__dirname, '..', 'uploads', 'clips')
+// Deduplicates concurrent download requests for the exact same normalized URL
+const inFlightDownloads = new Map()
+
+const hasLocalClipFile = (clip) => {
+  if (!clip || !clip.fileName) return false
+  const filePath = path.join(CLIPS_DIR, path.basename(clip.fileName))
+  try {
+    return fs.existsSync(filePath) && fs.statSync(filePath).size > 0
+  } catch {
+    return false
+  }
+}
+
+const inferMimeType = (clip) => {
+  if (clip?.mimeType) return clip.mimeType
+  const ext = path.extname(String(clip?.fileName || '')).toLowerCase()
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg'
+  if (ext === '.png') return 'image/png'
+  if (ext === '.webp') return 'image/webp'
+  return 'video/mp4'
+}
+
+const enrichFromStoryItem = async ({ storyId, sourceUid, normalizedUrl }) => {
+  if (!storyId) return null
+  try {
+    const story = await StoryProject.findById(storyId).select('items').lean()
+    if (!story || !Array.isArray(story.items)) return null
+    return (
+      story.items.find(it => (sourceUid && it.uid === sourceUid)) ||
+      story.items.find(it => normalizeMediaSourceUrl(it.url) === normalizedUrl) ||
+      null
+    )
+  } catch {
+    return null
+  }
+}
+
+const executeClipDownload = async ({
+  existingDoc = null,
+  storyId,
+  userId,
+  sourceUid = '',
+  cleanUrl,
+  normalizedUrl,
+  directMediaUrl = '',
+  thumbnailUrl = '',
+  mediaType = '',
+  preferImage = false,
+  allowImageFallback = false,
+  title = ''
+}) => {
+  const dedupKey = `${normalizedUrl || cleanUrl}::${preferImage ? 'image' : 'media'}`
+  if (inFlightDownloads.has(dedupKey)) {
+    return inFlightDownloads.get(dedupKey)
+  }
+
+  const taskPromise = (async () => {
+    let clip = existingDoc
+    if (clip) {
+      clip.status = 'downloading'
+      clip.error = ''
+      if (directMediaUrl) clip.directMediaUrl = directMediaUrl
+      if (thumbnailUrl) clip.thumbnailUrl = thumbnailUrl
+      if (mediaType) clip.mediaType = mediaType
+      clip.normalizedUrl = normalizedUrl
+      await clip.save()
+    } else {
+      clip = await DownloadedClip.create({
+        storyId: storyId || undefined,
+        userId,
+        sourceUid: String(sourceUid || '').trim(),
+        sourceUrl: cleanUrl,
+        normalizedUrl,
+        directMediaUrl,
+        thumbnailUrl,
+        mediaType,
+        platform: detectMediaPlatform(cleanUrl || directMediaUrl),
+        assetKind: preferImage || mediaType === 'image' || mediaType === 'carousel' ? 'image' : 'video',
+        title: String(title || cleanUrl).trim().slice(0, 180),
+        status: 'downloading'
+      })
+    }
+
+    try {
+      const result = await downloadClip({
+        url: cleanUrl,
+        title: clip.title,
+        directMediaUrl,
+        thumbnailUrl,
+        mediaType,
+        preferImage,
+        allowImageFallback
+      })
+      clip.fileName = result.fileName
+      clip.localUrl = result.localUrl
+      clip.fileSizeBytes = result.fileSizeBytes
+      clip.assetKind = result.assetKind || 'video'
+      clip.mimeType = result.mimeType || 'video/mp4'
+      clip.status = 'ready'
+      clip.error = ''
+      await clip.save()
+      return { ok: true, clip }
+    } catch (err) {
+      clip.status = 'failed'
+      clip.error = String(err.message || 'Download failed').slice(0, 300)
+      await clip.save()
+      return { ok: false, clip, statusCode: err.statusCode || 500 }
+    }
+  })()
+
+  inFlightDownloads.set(dedupKey, taskPromise)
+  try {
+    return await taskPromise
+  } finally {
+    inFlightDownloads.delete(dedupKey)
+  }
+}
 
 const requestDownload = async (req, res) => {
-  const { storyId, sourceUid = '', sourceUrl, title = '' } = req.body
+  const {
+    storyId,
+    sourceUid = '',
+    sourceUrl,
+    title = '',
+    directMediaUrl: rawDirectMediaUrl = '',
+    thumbnailUrl: rawThumbnailUrl = '',
+    mediaType: rawMediaType = '',
+    preferImage = false,
+    allowImageFallback = false
+  } = req.body || {}
 
   if (!sourceUrl || !String(sourceUrl).trim()) {
     return res.status(400).json({ message: 'sourceUrl is required.' })
   }
 
   const cleanUrl = String(sourceUrl).trim()
-  if (!isAllowedMediaUrl(cleanUrl)) {
+  const normalizedUrl = normalizeMediaSourceUrl(cleanUrl)
+  const isImageRequest = Boolean(preferImage) || ['image', 'carousel'].includes(String(rawMediaType || '').toLowerCase())
+
+  if (!isAllowedMediaUrl(cleanUrl) && !(isImageRequest && isSafePublicImageUrl(cleanUrl))) {
     return res.status(400).json({
       message: 'Only YouTube, Instagram, Facebook, X/Twitter, and TikTok URLs can be downloaded.'
     })
   }
 
-  // Return existing ready clip if already downloaded
-  const existing = await DownloadedClip.findOne({ sourceUrl: cleanUrl, status: 'ready' })
-  if (existing) {
+  // Return existing ready clip ONLY if the file still physically exists on disk
+  const existing = await DownloadedClip.findOne({
+    $or: [
+      ...(normalizedUrl ? [{ normalizedUrl }] : []),
+      { sourceUrl: cleanUrl }
+    ],
+    status: 'ready'
+  }).sort({ updatedAt: -1 })
+
+  if (existing && hasLocalClipFile(existing)) {
     return res.json(existing)
   }
 
-  const clip = await DownloadedClip.create({
-    storyId: storyId || undefined,
+  // Enrich missing directMediaUrl / thumbnailUrl / mediaType from StoryProject if available
+  let directMediaUrl = String(rawDirectMediaUrl || existing?.directMediaUrl || '').trim()
+  let thumbnailUrl = String(rawThumbnailUrl || existing?.thumbnailUrl || '').trim()
+  let mediaType = String(rawMediaType || existing?.mediaType || '').trim()
+
+  if ((!directMediaUrl || !mediaType) && storyId) {
+    const storyItem = await enrichFromStoryItem({ storyId, sourceUid, normalizedUrl })
+    if (storyItem) {
+      if (!directMediaUrl && storyItem.mediaUrl) directMediaUrl = storyItem.mediaUrl
+      if (!thumbnailUrl && storyItem.thumbnailUrl) thumbnailUrl = storyItem.thumbnailUrl
+      if (!mediaType && storyItem.mediaType) mediaType = storyItem.mediaType
+    }
+  }
+
+  const outcome = await executeClipDownload({
+    existingDoc: existing || null,
+    storyId,
     userId: req.session.user.id,
-    sourceUid: String(sourceUid || '').trim(),
-    sourceUrl: cleanUrl,
-    platform: detectMediaPlatform(cleanUrl),
-    title: String(title || cleanUrl).trim().slice(0, 180),
-    status: 'downloading'
+    sourceUid,
+    cleanUrl,
+    normalizedUrl,
+    directMediaUrl,
+    thumbnailUrl,
+    mediaType,
+    preferImage: Boolean(preferImage),
+    allowImageFallback: Boolean(allowImageFallback),
+    title: title || existing?.title || cleanUrl
   })
 
-  try {
-    const result = await downloadClip({ url: cleanUrl, title: clip.title })
-    clip.fileName = result.fileName
-    clip.localUrl = result.localUrl
-    clip.fileSizeBytes = result.fileSizeBytes
-    clip.status = 'ready'
-    clip.error = ''
-    await clip.save()
-    return res.status(201).json(clip)
-  } catch (err) {
-    clip.status = 'failed'
-    clip.error = err.stderr ? String(err.stderr).slice(0, 300) : (err.message || 'Download failed')
-    await clip.save()
-    return res.status(500).json({
-      message: clip.error,
-      clip
+  if (!outcome.ok) {
+    return res.status(outcome.statusCode).json({
+      message: outcome.clip.error,
+      clip: outcome.clip
     })
   }
+
+  return res.status(existing ? 200 : 201).json(outcome.clip)
+}
+
+const retryDownload = async (req, res) => {
+  const clip = await DownloadedClip.findById(req.params.id)
+  if (!clip) {
+    return res.status(404).json({ message: 'Clip record not found.' })
+  }
+
+  const cleanUrl = String(clip.sourceUrl || '').trim()
+  const normalizedUrl = clip.normalizedUrl || normalizeMediaSourceUrl(cleanUrl)
+
+  let directMediaUrl = clip.directMediaUrl || ''
+  let thumbnailUrl = clip.thumbnailUrl || ''
+  let mediaType = clip.mediaType || ''
+
+  if ((!directMediaUrl || !mediaType) && clip.storyId) {
+    const storyItem = await enrichFromStoryItem({
+      storyId: clip.storyId,
+      sourceUid: clip.sourceUid,
+      normalizedUrl
+    })
+    if (storyItem) {
+      if (!directMediaUrl && storyItem.mediaUrl) directMediaUrl = storyItem.mediaUrl
+      if (!thumbnailUrl && storyItem.thumbnailUrl) thumbnailUrl = storyItem.thumbnailUrl
+      if (!mediaType && storyItem.mediaType) mediaType = storyItem.mediaType
+    }
+  }
+
+  const outcome = await executeClipDownload({
+    existingDoc: clip,
+    storyId: clip.storyId,
+    userId: req.session.user.id,
+    sourceUid: clip.sourceUid,
+    cleanUrl,
+    normalizedUrl,
+    directMediaUrl,
+    thumbnailUrl,
+    mediaType,
+    preferImage: clip.assetKind === 'image',
+    allowImageFallback: true,
+    title: clip.title || cleanUrl
+  })
+
+  if (!outcome.ok) {
+    return res.status(outcome.statusCode).json({
+      message: outcome.clip.error,
+      clip: outcome.clip
+    })
+  }
+
+  return res.json(outcome.clip)
 }
 
 const listClips = async (req, res) => {
@@ -66,11 +266,24 @@ const listClips = async (req, res) => {
     filter.storyId = req.query.storyId
   }
   const clips = await DownloadedClip.find(filter).sort({ createdAt: -1 }).limit(60).lean()
-  return res.json(clips)
+
+  // Reflect actual disk presence so wiped ephemeral container files never masquerade as playable
+  const checked = clips.map(c => {
+    if (c.status === 'ready' && !hasLocalClipFile(c)) {
+      return {
+        ...c,
+        status: 'failed',
+        error: 'Local media file was cleared after a server restart. Click Retry to re-download.'
+      }
+    }
+    return c
+  })
+
+  return res.json(checked)
 }
 
 const serveClipFile = async (req, res) => {
-  const clip = await DownloadedClip.findById(req.params.id).lean()
+  const clip = await DownloadedClip.findById(req.params.id)
   if (!clip || !clip.fileName) {
     return res.status(404).json({ message: 'Clip file not found.' })
   }
@@ -78,7 +291,12 @@ const serveClipFile = async (req, res) => {
   const safeName = path.basename(clip.fileName)
   const filePath = path.join(CLIPS_DIR, safeName)
   if (!fs.existsSync(filePath)) {
-    return res.status(404).json({ message: 'Clip file missing on disk.' })
+    if (clip.status === 'ready') {
+      clip.status = 'failed'
+      clip.error = 'Clip file missing on disk after restart. Click Retry to re-download.'
+      await clip.save().catch(() => {})
+    }
+    return res.status(404).json({ message: 'Clip file missing on disk. Re-download or click Retry.' })
   }
 
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
@@ -89,7 +307,7 @@ const serveClipFile = async (req, res) => {
     return res.download(filePath, safeName)
   }
 
-  res.type('video/mp4')
+  res.type(inferMimeType(clip))
   return res.sendFile(filePath)
 }
 
@@ -100,4 +318,11 @@ const deleteClip = async (req, res) => {
   return res.json({ deleted: true, id: req.params.id })
 }
 
-module.exports = { requestDownload, listClips, serveClipFile, deleteClip }
+module.exports = {
+  hasLocalClipFile,
+  requestDownload,
+  retryDownload,
+  listClips,
+  serveClipFile,
+  deleteClip
+}

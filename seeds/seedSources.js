@@ -76,11 +76,18 @@ const upsertDefaultSources = async () => {
 
   for (const src of TOP_50_HIPHOP_SOURCES) {
     const res = await TrackedSource.updateOne(
-      { nicheId: hipHopNiche._id, slug: src.slug },
+      { userId: null, nicheId: hipHopNiche._id, slug: src.slug },
       {
+        $set: {
+          name: src.name,
+          category: src.category,
+          weight: src.weight,
+          handles: src.handles
+        },
         $setOnInsert: {
-          ...src,
+          userId: null,
           nicheId: hipHopNiche._id,
+          slug: src.slug,
           isCrossNiche: false,
           isCustom: false,
           isActive: true
@@ -90,6 +97,12 @@ const upsertDefaultSources = async () => {
     )
     if (res.upsertedCount > 0) inserted += 1
     else existing += 1
+
+    // Also sync corrected handles onto any existing non-custom per-user copies of this seeded slug
+    await TrackedSource.updateMany(
+      { userId: { $ne: null }, nicheId: hipHopNiche._id, slug: src.slug, isCustom: { $ne: true } },
+      { $set: { handles: src.handles } }
+    )
   }
 
   return {

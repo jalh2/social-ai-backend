@@ -20,6 +20,14 @@ const trackedSourceSchema = new mongoose.Schema({
     domain: { type: String, default: '', trim: true },
     rssUrl: { type: String, default: '', trim: true }
   },
+  handleStatus: {
+    x: { type: String, enum: ['verified', 'unverified', 'invalid'], default: 'unverified' },
+    instagram: { type: String, enum: ['verified', 'unverified', 'invalid'], default: 'unverified' },
+    tiktok: { type: String, enum: ['verified', 'unverified', 'invalid'], default: 'unverified' },
+    facebook: { type: String, enum: ['verified', 'unverified', 'invalid'], default: 'unverified' },
+    youtube: { type: String, enum: ['verified', 'unverified', 'invalid'], default: 'unverified' },
+    lastVerifiedAt: { type: Date, default: null }
+  },
   baselineMetrics: {
     followerCount: { type: Number, default: 0 },
     avgViews: { type: Number, default: 0 },

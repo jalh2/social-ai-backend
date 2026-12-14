@@ -5,7 +5,17 @@ const downloadedClipSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   sourceUid: { type: String, default: '' },
   sourceUrl: { type: String, required: true, trim: true },
+  normalizedUrl: { type: String, default: '', index: true },
+  directMediaUrl: { type: String, default: '' },
+  thumbnailUrl: { type: String, default: '' },
+  mediaType: { type: String, default: '' },
   platform: { type: String, default: 'unknown' },
+  assetKind: {
+    type: String,
+    enum: ['video', 'image'],
+    default: 'video'
+  },
+  mimeType: { type: String, default: 'video/mp4' },
   title: { type: String, default: '' },
   fileName: { type: String, default: '' },
   localUrl: { type: String, default: '' },

@@ -5,8 +5,14 @@ const {
   crawlSourceFeed,
   analyzeSourcePerformance
 } = require('../services/sourceFeedService')
-
-const cleanHandle = (value = '') => String(value).trim().replace(/^@+/, '')
+const {
+  cleanDomain,
+  cleanPlatformHandle,
+  validateHandleSyntax,
+  verifyOrResolveYouTubeHandle,
+  verifyAndResolveHandles,
+  mapWithConcurrency
+} = require('../utils/handleValidator')
 
 const resolveNicheId = (rawNicheId) => {
   if (rawNicheId && String(rawNicheId).trim()) {
@@ -43,6 +49,7 @@ const ensureUserSourceCopy = async (userId, nicheId) => {
           slug: tpl.slug,
           category: tpl.category,
           handles: tpl.handles || {},
+          handleStatus: tpl.handleStatus || undefined,
           baselineMetrics: tpl.baselineMetrics || {},
           weight: tpl.weight ?? 1,
           isCrossNiche: Boolean(tpl.isCrossNiche),
@@ -108,13 +115,15 @@ const seedSources = async (req, res) => {
         updateOne: {
           filter: { userId, nicheId: result.nicheId, slug: tpl.slug },
           update: {
+            $set: {
+              handles: tpl.handles || {}
+            },
             $setOnInsert: {
               userId,
               nicheId: result.nicheId,
               name: tpl.name,
               slug: tpl.slug,
               category: tpl.category,
-              handles: tpl.handles || {},
               baselineMetrics: tpl.baselineMetrics || {},
               weight: tpl.weight ?? 1,
               isCrossNiche: Boolean(tpl.isCrossNiche),
@@ -131,6 +140,66 @@ const seedSources = async (req, res) => {
   return res.json(result)
 }
 
+const sanitizeSubmittedHandles = async (rawHandles = {}, sourceName = '') => {
+  const errors = []
+  const cleaned = {}
+
+  for (const plat of ['x', 'instagram', 'tiktok', 'facebook']) {
+    const rawVal = String(rawHandles[plat] || '').trim()
+    if (!rawVal) {
+      cleaned[plat] = ''
+      continue
+    }
+    const check = validateHandleSyntax(plat, rawVal)
+    if (!check.valid) {
+      errors.push(check.reason || `Invalid ${plat} handle "${rawVal}"`)
+    } else {
+      cleaned[plat] = check.clean
+    }
+  }
+
+  const rawYt = String(rawHandles.youtube || '').trim()
+  let ytVerified = false
+  if (!rawYt) {
+    cleaned.youtube = ''
+  } else {
+    const ytCheck = validateHandleSyntax('youtube', rawYt)
+    if (ytCheck.valid) {
+      cleaned.youtube = ytCheck.clean
+    } else if (ytCheck.needsResolution) {
+      const resolved = await verifyOrResolveYouTubeHandle(rawYt, sourceName)
+      if (resolved.handle) {
+        cleaned.youtube = resolved.handle
+        ytVerified = true
+      } else {
+        errors.push(`Could not resolve YouTube channel "${rawYt}". Enter its exact @handle (e.g. @ChannelHandle).`)
+      }
+    } else {
+      errors.push(ytCheck.reason || `Invalid YouTube handle "${rawYt}"`)
+    }
+  }
+
+  const rawDomain = String(rawHandles.domain || '').trim()
+  if (!rawDomain) {
+    cleaned.domain = ''
+  } else {
+    const d = cleanDomain(rawDomain)
+    if (!d) errors.push(`Invalid website domain "${rawDomain}"`)
+    else cleaned.domain = d
+  }
+
+  const rawRss = String(rawHandles.rssUrl || '').trim()
+  if (!rawRss) {
+    cleaned.rssUrl = ''
+  } else if (!/^https?:\/\//i.test(rawRss)) {
+    errors.push('RSS URL must start with http:// or https://')
+  } else {
+    cleaned.rssUrl = rawRss
+  }
+
+  return { cleaned, errors, ytVerified }
+}
+
 const createSource = async (req, res) => {
   const { name, category = 'custom', handles = {}, weight = 1.1, nicheId, isCrossNiche = false } = req.body
   const resolvedNicheId = resolveNicheId(nicheId)
@@ -140,21 +209,16 @@ const createSource = async (req, res) => {
   const userId = req.session?.user?.id || null
   await TrackedSource.ensurePerUserSourceIndex()
 
-  const cleanedHandles = {
-    x: cleanHandle(handles.x),
-    instagram: cleanHandle(handles.instagram),
-    tiktok: cleanHandle(handles.tiktok),
-    facebook: cleanHandle(handles.facebook),
-    youtube: String(handles.youtube || '').trim(),
-    domain: String(handles.domain || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, ''),
-    rssUrl: String(handles.rssUrl || '').trim()
+  const { cleaned: cleanedHandles, errors, ytVerified } = await sanitizeSubmittedHandles(handles, name)
+  if (errors.length > 0) {
+    return res.status(400).json({ message: errors.join('. ') })
   }
 
   const hasAnyHandle = Object.values(cleanedHandles).some(Boolean)
   const displayName = String(name || cleanedHandles.x || cleanedHandles.instagram || cleanedHandles.tiktok || cleanedHandles.youtube || cleanedHandles.facebook || '').trim()
 
   if (!displayName || !hasAnyHandle) {
-    return res.status(400).json({ message: 'Provide a name and at least one social handle, domain, or RSS URL.' })
+    return res.status(400).json({ message: 'Provide a name and at least one valid social handle, domain, or RSS URL.' })
   }
 
   let slug = slugify(displayName)
@@ -170,6 +234,14 @@ const createSource = async (req, res) => {
     slug,
     category,
     handles: cleanedHandles,
+    handleStatus: {
+      x: 'unverified',
+      instagram: 'unverified',
+      tiktok: 'unverified',
+      facebook: 'unverified',
+      youtube: ytVerified ? 'verified' : 'unverified',
+      lastVerifiedAt: ytVerified ? new Date() : null
+    },
     weight: Number(weight) || 1.1,
     isCrossNiche: Boolean(isCrossNiche) || category === 'cross_niche',
     isCustom: true,
@@ -192,17 +264,34 @@ const updateSource = async (req, res) => {
   if (req.body.weight !== undefined) source.weight = Number(req.body.weight) || source.weight
 
   if (req.body.handles && typeof req.body.handles === 'object') {
-    source.handles = {
-      x: req.body.handles.x !== undefined ? cleanHandle(req.body.handles.x) : source.handles.x,
-      instagram: req.body.handles.instagram !== undefined ? cleanHandle(req.body.handles.instagram) : source.handles.instagram,
-      tiktok: req.body.handles.tiktok !== undefined ? cleanHandle(req.body.handles.tiktok) : (source.handles.tiktok || ''),
-      facebook: req.body.handles.facebook !== undefined ? cleanHandle(req.body.handles.facebook) : source.handles.facebook,
-      youtube: req.body.handles.youtube !== undefined ? String(req.body.handles.youtube).trim() : source.handles.youtube,
-      domain: req.body.handles.domain !== undefined
-        ? String(req.body.handles.domain).trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '')
-        : source.handles.domain,
-      rssUrl: req.body.handles.rssUrl !== undefined ? String(req.body.handles.rssUrl).trim() : source.handles.rssUrl
+    const mergedRaw = {
+      x: req.body.handles.x !== undefined ? req.body.handles.x : source.handles?.x,
+      instagram: req.body.handles.instagram !== undefined ? req.body.handles.instagram : source.handles?.instagram,
+      tiktok: req.body.handles.tiktok !== undefined ? req.body.handles.tiktok : (source.handles?.tiktok || ''),
+      facebook: req.body.handles.facebook !== undefined ? req.body.handles.facebook : source.handles?.facebook,
+      youtube: req.body.handles.youtube !== undefined ? req.body.handles.youtube : source.handles?.youtube,
+      domain: req.body.handles.domain !== undefined ? req.body.handles.domain : source.handles?.domain,
+      rssUrl: req.body.handles.rssUrl !== undefined ? req.body.handles.rssUrl : source.handles?.rssUrl
     }
+
+    const { cleaned, errors, ytVerified } = await sanitizeSubmittedHandles(mergedRaw, source.name)
+    if (errors.length > 0) {
+      return res.status(400).json({ message: errors.join('. ') })
+    }
+
+    const prevHandles = source.handles?.toObject ? source.handles.toObject() : (source.handles || {})
+    const nextStatus = source.handleStatus?.toObject
+      ? source.handleStatus.toObject()
+      : { ...(source.handleStatus || {}) }
+
+    for (const plat of ['x', 'instagram', 'tiktok', 'facebook', 'youtube']) {
+      if (cleaned[plat] !== (prevHandles[plat] || '')) {
+        nextStatus[plat] = plat === 'youtube' && ytVerified ? 'verified' : 'unverified'
+      }
+    }
+
+    source.handles = cleaned
+    source.handleStatus = nextStatus
   }
 
   await source.save()
@@ -274,6 +363,87 @@ const analyzeSourcePerformanceHandler = async (req, res) => {
   }
 }
 
+const verifySingleSource = async (req, res) => {
+  const userId = req.session?.user?.id || null
+  const source = await TrackedSource.findOne({ _id: req.params.id, userId })
+  if (!source) return res.status(404).json({ message: 'Source not found' })
+
+  const { autoRemoveInvalid = false } = req.body || {}
+  const { handles, handleStatus } = await verifyAndResolveHandles(source.handles || {}, {
+    sourceName: source.name,
+    verifyNetwork: true,
+    preferWebsiteLinks: true
+  })
+
+  if (autoRemoveInvalid) {
+    for (const plat of ['x', 'instagram', 'tiktok', 'facebook', 'youtube']) {
+      if (handleStatus[plat] === 'invalid') {
+        handles[plat] = ''
+        handleStatus[plat] = 'unverified'
+      }
+    }
+  }
+
+  source.handles = handles
+  source.handleStatus = handleStatus
+  await source.save()
+
+  return res.json(source)
+}
+
+const verifyBatchSources = async (req, res) => {
+  const userId = req.session?.user?.id || null
+  const resolvedNicheId = resolveNicheId(req.body?.nicheId)
+  if (!resolvedNicheId) {
+    return res.status(400).json({ message: 'Select a niche first.' })
+  }
+
+  const { autoRemoveInvalid = false } = req.body || {}
+  const sources = await TrackedSource.find({ userId, nicheId: resolvedNicheId })
+  if (!sources.length) {
+    return res.json({ checked: 0, verifiedCount: 0, invalidCount: 0, updatedHandles: 0 })
+  }
+
+  let verifiedCount = 0
+  let invalidCount = 0
+  let updatedHandles = 0
+
+  await mapWithConcurrency(sources, 8, async (src) => {
+    const beforeJson = JSON.stringify(src.handles?.toObject ? src.handles.toObject() : src.handles)
+    const { handles, handleStatus } = await verifyAndResolveHandles(src.handles || {}, {
+      sourceName: src.name,
+      verifyNetwork: true,
+      preferWebsiteLinks: true
+    })
+
+    for (const plat of ['x', 'instagram', 'tiktok', 'facebook', 'youtube']) {
+      if (handleStatus[plat] === 'verified') verifiedCount += 1
+      if (handleStatus[plat] === 'invalid') {
+        invalidCount += 1
+        if (autoRemoveInvalid) {
+          handles[plat] = ''
+          handleStatus[plat] = 'unverified'
+        }
+      }
+    }
+
+    if (JSON.stringify(handles) !== beforeJson) {
+      updatedHandles += 1
+    }
+
+    src.handles = handles
+    src.handleStatus = handleStatus
+    await src.save()
+  })
+
+  return res.json({
+    checked: sources.length,
+    verifiedCount,
+    invalidCount,
+    updatedHandles
+  })
+}
+
 module.exports = {
   listSources,
   seedSources,
@@ -283,5 +453,7 @@ module.exports = {
   bulkToggleSources,
   getSourceFeedHandler,
   crawlSourceFeedHandler,
-  analyzeSourcePerformanceHandler
+  analyzeSourcePerformanceHandler,
+  verifySingleSource,
+  verifyBatchSources
 }

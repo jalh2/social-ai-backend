@@ -8,16 +8,16 @@ const { mapRawTikTokPost } = require('../adapters/apifyTikTokAdapter')
 const { mapRawTweet } = require('../adapters/apifyXAdapter')
 const { mapRawYouTubeVideo } = require('../adapters/apifyYoutubeAdapter')
 const { mapRawFacebookPost } = require('../adapters/apifyFacebookAdapter')
+const {
+  cleanPlatformHandle,
+  validateHandleSyntax,
+  buildPlatformProfileUrl,
+  verifyOrResolveYouTubeHandle,
+  verifyXHandleLive,
+  verifyTikTokHandleLive
+} = require('../utils/handleValidator')
 
 const CRAWLABLE_PLATFORMS = ['instagram', 'tiktok', 'x', 'youtube', 'facebook']
-
-const cleanHandle = (value = '') =>
-  String(value || '')
-    .trim()
-    .replace(/^https?:\/\/(www\.)?(instagram\.com|tiktok\.com|x\.com|twitter\.com|youtube\.com|facebook\.com)\/@?/i, '')
-    .replace(/^@+/, '')
-    .split(/[/?#]/)[0]
-    .trim()
 
 const getAvailablePlatforms = (source) => {
   const handles = source?.handles || {}
@@ -71,14 +71,86 @@ const rankFeedItems = (items = []) => {
 }
 
 const crawlSinglePlatformRaw = async (source, platform, rawHandle, limit) => {
-  const handle = cleanHandle(rawHandle)
   const actorId = getActorId(platform)
+
+  if (platform === 'youtube') {
+    let ytHandle = String(rawHandle || '').trim()
+    const syntax = validateHandleSyntax('youtube', ytHandle)
+
+    if (!syntax.valid) {
+      const resolved = await verifyOrResolveYouTubeHandle(ytHandle, source?.name || '')
+      if (!resolved.handle) {
+        const err = new Error(
+          `Could not resolve "${ytHandle}" to a valid YouTube @handle. Click Edit on ${source?.name || 'this source'} to set its exact YouTube @handle.`
+        )
+        err.statusCode = 422
+        if (source?._id) {
+          await TrackedSource.updateOne(
+            { _id: source._id },
+            { $set: { 'handleStatus.youtube': 'invalid', 'handleStatus.lastVerifiedAt': new Date() } }
+          )
+        }
+        throw err
+      }
+      ytHandle = resolved.handle
+      if (source?._id) {
+        await TrackedSource.updateOne(
+          { _id: source._id },
+          {
+            $set: {
+              'handles.youtube': ytHandle,
+              'handleStatus.youtube': resolved.status || 'verified',
+              'handleStatus.lastVerifiedAt': new Date()
+            }
+          }
+        )
+        if (source.handles) source.handles.youtube = ytHandle
+      }
+    } else {
+      ytHandle = syntax.clean
+    }
+
+    const startUrl = buildPlatformProfileUrl('youtube', ytHandle)
+    if (!startUrl) {
+      const err = new Error(`Invalid YouTube handle "${rawHandle}".`)
+      err.statusCode = 400
+      throw err
+    }
+
+    const rawVideos = await runActorSync(
+      actorId,
+      {
+        startUrls: [{ url: startUrl }],
+        maxResults: limit,
+        maxResultsShorts: Math.min(8, limit),
+        maxResultStreams: 0
+      },
+      { timeoutSecs: 45, maxItems: limit }
+    )
+    return rawVideos
+      .filter(v => v && (v.id || v.url || v.title))
+      .map(v => mapRawYouTubeVideo(v, { matchedSource: source, matchedFrom: 'curated', creatorAvgViews: 0 }))
+  }
+
+  const syntax = validateHandleSyntax(platform, rawHandle)
+  if (!syntax.valid || !syntax.clean) {
+    if (source?._id) {
+      await TrackedSource.updateOne(
+        { _id: source._id },
+        { $set: { [`handleStatus.${platform}`]: 'invalid', 'handleStatus.lastVerifiedAt': new Date() } }
+      )
+    }
+    const err = new Error(syntax.reason || `Invalid ${platform} handle "${rawHandle}".`)
+    err.statusCode = 400
+    throw err
+  }
+  const handle = syntax.clean
 
   if (platform === 'instagram') {
     const rawPosts = await runActorSync(
       actorId,
       {
-        directUrls: [`https://www.instagram.com/${handle}/`],
+        directUrls: [buildPlatformProfileUrl('instagram', handle)],
         resultsType: 'posts',
         resultsLimit: limit,
         addParentData: false
@@ -122,34 +194,11 @@ const crawlSinglePlatformRaw = async (source, platform, rawHandle, limit) => {
       .map(t => mapRawTweet(t, { matchedSource: source, matchedFrom: 'curated', creatorAvgViews: 0 }))
   }
 
-  if (platform === 'youtube') {
-    const cleanYt = String(rawHandle || '').trim()
-    const startUrl = /^https?:\/\//i.test(cleanYt)
-      ? cleanYt
-      : (cleanYt.startsWith('@')
-          ? `https://www.youtube.com/${cleanYt}`
-          : `https://www.youtube.com/@${cleanYt.replace(/\s+/g, '')}`)
-
-    const rawVideos = await runActorSync(
-      actorId,
-      {
-        startUrls: [{ url: startUrl }],
-        maxResults: limit,
-        maxResultsShorts: Math.min(8, limit),
-        maxResultStreams: 0
-      },
-      { timeoutSecs: 45, maxItems: limit }
-    )
-    return rawVideos
-      .filter(v => v && (v.id || v.url || v.title))
-      .map(v => mapRawYouTubeVideo(v, { matchedSource: source, matchedFrom: 'curated', creatorAvgViews: 0 }))
-  }
-
   if (platform === 'facebook') {
     const rawPosts = await runActorSync(
       actorId,
       {
-        startUrls: [{ url: `https://www.facebook.com/${handle}` }],
+        startUrls: [{ url: buildPlatformProfileUrl('facebook', handle) }],
         resultsLimit: limit
       },
       { timeoutSecs: 45, maxItems: limit }
@@ -184,6 +233,53 @@ const crawlSourceFeed = async (source, platform, { limit = 14 } = {}) => {
 
   const safeLimit = Math.min(24, Math.max(6, Number(limit) || 14))
   const mappedItems = await crawlSinglePlatformRaw(source, platform, rawHandle, safeLimit)
+  const effectiveHandle = String(source.handles?.[platform] || rawHandle).trim()
+
+  if (mappedItems.length === 0) {
+    let liveStatus = 'unverified'
+    if (platform === 'youtube') {
+      const ytCheck = await verifyOrResolveYouTubeHandle(effectiveHandle, source.name)
+      liveStatus = ytCheck.status
+      if (ytCheck.handle && ytCheck.handle.toLowerCase() !== cleanPlatformHandle('youtube', effectiveHandle).toLowerCase()) {
+        await TrackedSource.updateOne(
+          { _id: source._id },
+          {
+            $set: {
+              'handles.youtube': ytCheck.handle,
+              'handleStatus.youtube': 'verified',
+              'handleStatus.lastVerifiedAt': new Date()
+            }
+          }
+        )
+        const err = new Error(
+          `Auto-corrected ${source.name}'s YouTube handle from "${effectiveHandle}" to "@${ytCheck.handle}". Click Crawl Live Feed again to fetch posts.`
+        )
+        err.statusCode = 409
+        throw err
+      }
+    } else if (platform === 'x') {
+      liveStatus = await verifyXHandleLive(cleanPlatformHandle('x', effectiveHandle))
+    } else if (platform === 'tiktok') {
+      liveStatus = await verifyTikTokHandleLive(cleanPlatformHandle('tiktok', effectiveHandle))
+    }
+
+    if (liveStatus === 'invalid') {
+      await TrackedSource.updateOne(
+        { _id: source._id },
+        {
+          $set: {
+            [`handleStatus.${platform}`]: 'invalid',
+            'handleStatus.lastVerifiedAt': new Date()
+          }
+        }
+      )
+      const err = new Error(
+        `Handle "@${effectiveHandle.replace(/^@+/, '')}" was not found on ${platform.toUpperCase()}. Click Edit or Auto-Verify on ${source.name} to fix the handle.`
+      )
+      err.statusCode = 422
+      throw err
+    }
+  }
 
   const viewVals = mappedItems.map(i => Number(i.metrics?.views || 0)).filter(v => v > 0)
   const avgViews = viewVals.length
@@ -206,17 +302,17 @@ const crawlSourceFeed = async (source, platform, { limit = 14 } = {}) => {
     }
   })
 
-  if (avgViews > 0) {
-    await TrackedSource.updateOne(
-      { _id: source._id },
-      {
-        $set: {
-          'baselineMetrics.avgViews': avgViews,
-          'baselineMetrics.lastScrapedAt': new Date()
-        }
-      }
-    )
+  const sourceSetFields = {
+    'baselineMetrics.lastScrapedAt': new Date()
   }
+  if (avgViews > 0) {
+    sourceSetFields['baselineMetrics.avgViews'] = avgViews
+  }
+  if (mappedItems.length > 0) {
+    sourceSetFields[`handleStatus.${platform}`] = 'verified'
+    sourceSetFields['handleStatus.lastVerifiedAt'] = new Date()
+  }
+  await TrackedSource.updateOne({ _id: source._id }, { $set: sourceSetFields })
 
   const snapshot = await SourceFeedSnapshot.findOneAndUpdate(
     { sourceId: source._id, platform },

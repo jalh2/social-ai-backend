@@ -1,6 +1,11 @@
 const TrackedSource = require('../models/trackedSourceModel')
 const { isApifyConfigured, getActorId, runActorSync } = require('../utils/apifyClient')
 const { normalizeItem, computeOutlierRatio } = require('../utils/normalizeItem')
+const {
+  buildPlatformProfileUrl,
+  validateHandleSyntax,
+  verifyOrResolveYouTubeHandle
+} = require('../utils/handleValidator')
 
 const MAX_CHANNELS_PER_RUN = 4
 const RESULTS_PER_QUERY = 8
@@ -161,18 +166,36 @@ const fetchYouTube = async ({ topic = '', sources = [], customHandles = [], limi
   const seen = new Set()
   for (const h of cleanCustom.slice(0, 2)) {
     const key = h.toLowerCase()
-    if (!seen.has(key)) {
+    const profileUrl = buildPlatformProfileUrl('youtube', h, { youtubeTab: 'videos' })
+    if (profileUrl && !seen.has(key)) {
       seen.add(key)
-      startUrls.push({ url: `https://www.youtube.com/@${h}/videos` })
+      startUrls.push({ url: profileUrl })
     }
   }
   for (const s of ytSources) {
     if (startUrls.length >= MAX_CHANNELS_PER_RUN) break
-    const h = cleanChannelHandle(s.handles.youtube)
-    const key = h.toLowerCase()
-    if (h && !seen.has(key)) {
+    let rawYt = String(s.handles.youtube || '').trim()
+    const syntax = validateHandleSyntax('youtube', rawYt)
+    if (!syntax.valid && syntax.needsResolution) {
+      const resolved = await verifyOrResolveYouTubeHandle(rawYt, s.name)
+      if (resolved.handle) {
+        rawYt = resolved.handle
+        s.handles.youtube = resolved.handle
+        if (s._id && TrackedSource?.db?.readyState === 1) {
+          TrackedSource.updateOne(
+            { _id: s._id },
+            { $set: { 'handles.youtube': resolved.handle, 'handleStatus.youtube': 'verified' } }
+          ).catch(() => {})
+        }
+      } else {
+        continue
+      }
+    }
+    const profileUrl = buildPlatformProfileUrl('youtube', rawYt, { youtubeTab: 'videos' })
+    const key = rawYt.toLowerCase()
+    if (profileUrl && !seen.has(key)) {
       seen.add(key)
-      startUrls.push({ url: `https://www.youtube.com/@${h}/videos` })
+      startUrls.push({ url: profileUrl })
     }
   }
 
