@@ -1,7 +1,11 @@
+const fs = require('fs')
+const path = require('path')
 require('dotenv').config()
+if (fs.existsSync('/etc/secrets/.env')) {
+  require('dotenv').config({ path: '/etc/secrets/.env' })
+}
 const express = require('express')
 const cors = require('cors')
-const path = require('path')
 const session = require('express-session')
 const MongoStore = require('connect-mongo')
 const connectDB = require('./config')
@@ -80,10 +84,21 @@ app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
+    uptimeSec: Math.round(process.uptime()),
+    render: process.env.RENDER_SERVICE_ID
+      ? {
+          serviceId: process.env.RENDER_SERVICE_ID,
+          serviceName: process.env.RENDER_SERVICE_NAME || '',
+          externalUrl: process.env.RENDER_EXTERNAL_URL || '',
+          gitCommit: (process.env.RENDER_GIT_COMMIT || '').slice(0, 7)
+        }
+      : null,
     integrations: {
       apifyConfigured: isApifyConfigured(),
       llmConfigured: Boolean(llm.provider && llm.apiKey),
-      llmProvider: llm.provider || null
+      llmProvider: llm.provider || null,
+      googleConfigured: Boolean((process.env.GOOGLE_CLIENT_ID || '').trim()),
+      hfConfigured: Boolean((process.env.HF_TOKEN || '').trim())
     }
   })
 })
