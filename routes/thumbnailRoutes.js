@@ -3,6 +3,8 @@ const multer = require('multer')
 const router = express.Router()
 const {
   processSubject,
+  aiTeardrop,
+  aiEnhance4k,
   generateThumbnail,
   generateSplitThumbnail,
   extractStyle,
@@ -16,7 +18,7 @@ const { requireAuth } = require('../middleware/auth')
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 12 * 1024 * 1024 },
+  limits: { fileSize: 30 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
     if (/^image\/(jpeg|jpg|png|webp|avif)$/i.test(file.mimetype)) {
       cb(null, true)
@@ -27,6 +29,8 @@ const upload = multer({
 })
 
 router.post('/prepare-subject', requireAuth, upload.single('image'), processSubject)
+router.post('/ai-teardrop', requireAuth, upload.single('image'), aiTeardrop)
+router.post('/ai-enhance', requireAuth, upload.single('image'), aiEnhance4k)
 router.post('/generate', requireAuth, upload.single('image'), generateThumbnail)
 router.post(
   '/generate-split',

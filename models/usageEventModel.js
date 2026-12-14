@@ -14,7 +14,7 @@ const usageEventSchema = new mongoose.Schema({
   },
   provider: {
     type: String,
-    enum: ['gemini', 'openai', 'apify'],
+    enum: ['gemini', 'openai', 'huggingface', 'apify'],
     required: true,
     index: true
   },

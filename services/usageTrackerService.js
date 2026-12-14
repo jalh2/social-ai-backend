@@ -8,6 +8,9 @@ const FEATURE_LABELS = {
   thumbnail_hooks: 'Thumbnail Hook Ideas',
   thumbnail_style_vision: 'Thumbnail Style Vision',
   thumbnail_image_gen: 'Thumbnail AI Image Gen',
+  thumbnail_ai_teardrop: 'Thumbnail AI Teardrop',
+  thumbnail_ai_enhance_4k: 'Thumbnail AI 4K Enhance',
+  thumbnail_ai_face_effect: 'Thumbnail AI Face Effects',
   apify_crawl: 'Apify Social Crawls (Est.)',
   other_llm: 'Other AI Calls'
 }
@@ -236,7 +239,7 @@ const getUsageSummary = async ({ days = 30 } = {}) => {
       isEstimate: Boolean(ev.isEstimate),
       createdAt: ev.createdAt
     })),
-    pricingNote: 'Rough USD estimate using Gemini/OpenAI token rates, ~$0.039/image for AI thumbnails, and estimated per-run/per-item Apify rates.'
+    pricingNote: 'Rough USD estimate using Gemini/OpenAI token rates, ~$0.039/image for AI thumbnails, teardrops & 4K enhancements, and estimated per-run/per-item Apify rates.'
   }
 }
 

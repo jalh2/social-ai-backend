@@ -1,6 +1,7 @@
 const path = require('path')
 const fs = require('fs')
 const sharp = require('sharp')
+const { recordImageUsage } = require('./usageTrackerService')
 
 const THUMBNAILS_DIR = path.join(__dirname, '..', 'uploads', 'thumbnails')
 const MAX_SAVED_THUMBNAILS = 20
@@ -31,7 +32,13 @@ const slugify = (str = 'thumbnail') =>
     .replace(/^-+|-+$/g, '')
     .slice(0, 40) || 'thumbnail'
 
-const callHuggingFaceImageEdit = async ({ imageBuffer, mimeType = 'image/jpeg', prompt }) => {
+const callHuggingFaceImageEdit = async ({
+  imageBuffer,
+  mimeType = 'image/jpeg',
+  prompt,
+  feature = 'thumbnail_ai_face_effect',
+  meta = {}
+}) => {
   const token = process.env.HF_TOKEN
   if (!token) {
     throw new Error('HF_TOKEN is not set in backend/.env.')
@@ -57,10 +64,26 @@ const callHuggingFaceImageEdit = async ({ imageBuffer, mimeType = 'image/jpeg', 
   }
 
   const arrayBuffer = await outBlob.arrayBuffer()
-  return Buffer.from(arrayBuffer)
+  const buffer = Buffer.from(arrayBuffer)
+
+  recordImageUsage({
+    provider: 'huggingface',
+    model,
+    feature,
+    imageCount: 1,
+    meta
+  })
+
+  return { buffer, provider: 'huggingface', model }
 }
 
-const callGeminiImageEdit = async ({ imageBuffer, mimeType = 'image/jpeg', prompt }) => {
+const callGeminiImageEdit = async ({
+  imageBuffer,
+  mimeType = 'image/jpeg',
+  prompt,
+  feature = 'thumbnail_ai_face_effect',
+  meta = {}
+}) => {
   const apiKey = process.env.GEMINI_API_KEY
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not set in backend/.env.')
@@ -90,7 +113,7 @@ const callGeminiImageEdit = async ({ imageBuffer, mimeType = 'image/jpeg', promp
         responseModalities: ['IMAGE']
       }
     }),
-    signal: AbortSignal.timeout(55000)
+    signal: AbortSignal.timeout(70000)
   })
 
   const data = await res.json().catch(() => null)
@@ -105,14 +128,232 @@ const callGeminiImageEdit = async ({ imageBuffer, mimeType = 'image/jpeg', promp
     throw new Error('Gemini image model returned no image.')
   }
 
-  return Buffer.from(imgPart.inlineData.data, 'base64')
+  const usage = data?.usageMetadata || {}
+  recordImageUsage({
+    provider: 'gemini',
+    model,
+    feature,
+    imageCount: 1,
+    inputTokens: usage.promptTokenCount || 0,
+    outputTokens: usage.candidatesTokenCount || 0,
+    meta
+  })
+
+  return {
+    buffer: Buffer.from(imgPart.inlineData.data, 'base64'),
+    provider: 'gemini',
+    model
+  }
 }
 
-const callPortraitImageEdit = async ({ imageBuffer, mimeType = 'image/jpeg', prompt }) => {
-  if (process.env.HF_TOKEN) {
-    return callHuggingFaceImageEdit({ imageBuffer, mimeType, prompt })
+const callPortraitImageEdit = async ({
+  imageBuffer,
+  mimeType = 'image/jpeg',
+  prompt,
+  feature = 'thumbnail_ai_face_effect',
+  meta = {}
+}) => {
+  if (process.env.GEMINI_API_KEY) {
+    try {
+      return await callGeminiImageEdit({ imageBuffer, mimeType, prompt, feature, meta })
+    } catch (geminiErr) {
+      if (process.env.HF_TOKEN) {
+        return callHuggingFaceImageEdit({ imageBuffer, mimeType, prompt, feature, meta })
+      }
+      throw geminiErr
+    }
   }
-  return callGeminiImageEdit({ imageBuffer, mimeType, prompt })
+  if (process.env.HF_TOKEN) {
+    return callHuggingFaceImageEdit({ imageBuffer, mimeType, prompt, feature, meta })
+  }
+  throw new Error('GEMINI_API_KEY or HF_TOKEN is required in backend/.env for AI image editing.')
+}
+
+/**
+ * Prepares an uploaded image for AI editing. If the image is a transparent cutout,
+ * extracts its alpha channel so it can be restored after the AI edit and flattens
+ * onto a clean neutral dark background for the model.
+ */
+const prepareInputForAiEdit = async (imageBuffer) => {
+  const oriented = sharp(imageBuffer).rotate()
+  const meta = await oriented.metadata()
+  const origWidth = meta.width || 1024
+  const origHeight = meta.height || 1024
+
+  let alphaChannelBuffer = null
+  if (meta.hasAlpha) {
+    const { data } = await sharp(imageBuffer)
+      .rotate()
+      .ensureAlpha()
+      .extractChannel('alpha')
+      .raw()
+      .toBuffer({ resolveWithObject: true })
+
+    let transparentPixels = 0
+    const step = Math.max(1, Math.floor(data.length / 4000))
+    for (let i = 0; i < data.length; i += step) {
+      if (data[i] < 245) {
+        transparentPixels += 1
+        if (transparentPixels > 8) break
+      }
+    }
+
+    if (transparentPixels > 8) {
+      alphaChannelBuffer = await sharp(imageBuffer)
+        .rotate()
+        .ensureAlpha()
+        .extractChannel('alpha')
+        .png()
+        .toBuffer()
+    }
+  }
+
+  let modelPipeline = sharp(imageBuffer).rotate()
+  if (alphaChannelBuffer) {
+    modelPipeline = modelPipeline.flatten({ background: { r: 18, g: 20, b: 26 } })
+  }
+
+  const modelInputBuffer = await modelPipeline
+    .resize(1536, 1536, { fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality: 92 })
+    .toBuffer()
+
+  return {
+    modelInputBuffer,
+    modelMimeType: 'image/jpeg',
+    origWidth,
+    origHeight,
+    alphaChannelBuffer
+  }
+}
+
+const restoreAlphaIfNeeded = async (editedBuffer, alphaChannelBuffer) => {
+  if (!alphaChannelBuffer) return editedBuffer
+  const outMeta = await sharp(editedBuffer).metadata()
+  const w = outMeta.width || 1024
+  const h = outMeta.height || 1024
+
+  const resizedAlpha = await sharp(alphaChannelBuffer)
+    .resize(w, h, { fit: 'fill', kernel: sharp.kernel.lanczos3 })
+    .toBuffer()
+
+  return sharp(editedBuffer)
+    .removeAlpha()
+    .joinChannel(resizedAlpha)
+    .png({ compressionLevel: 8 })
+    .toBuffer()
+}
+
+/**
+ * Adds photorealistic AI teardrops & red puffy eyes to a portrait while preserving
+ * identity, framing, lighting, and any existing transparent cutout alpha mask.
+ */
+const applyAiTeardrop = async ({ imageBuffer, mimeType = 'image/jpeg', intensity = 0.8 }) => {
+  const clampedIntensity = Math.max(0.3, Math.min(1.0, Number(intensity) || 0.8))
+  const prepared = await prepareInputForAiEdit(imageBuffer)
+
+  let intensityDesc = 'moderate, clearly visible emotional crying with noticeable red puffy eyelids, slightly bloodshot watery eyes, and realistic glistening clear tear streams and droplets rolling down both cheeks'
+  if (clampedIntensity < 0.55) {
+    intensityDesc = 'subtle, restrained emotional crying with lightly reddened eyes, glossy watery lower eyelids, and a single delicate realistic clear teardrop glistening on each cheek'
+  } else if (clampedIntensity >= 0.85) {
+    intensityDesc = 'intense, dramatic YouTube-thumbnail emotional crying with deeply red bloodshot puffy eyes, swollen glossy lower eyelids, and prominent photorealistic 3D glistening tear streams and hanging tear droplets running down both cheeks'
+  }
+
+  const prompt = [
+    `Edit this portrait photo to add ${intensityDesc}.`,
+    'Make the tears look 100% photorealistic with natural liquid refraction, subtle specular light catchlights matching the existing lighting direction, and realistic wet skin sheen.',
+    'STRICT RULES: Keep the exact same person, facial identity, expression, hair, clothing, pose, camera angle, framing, color tone, and background completely unchanged — ONLY add the realistic tears and red puffy watery eyes.',
+    'Do NOT crop, zoom, reposition, or distort the face. Do NOT add any text, letters, logos, or watermarks.'
+  ].join(' ')
+
+  const aiResult = await callPortraitImageEdit({
+    imageBuffer: prepared.modelInputBuffer,
+    mimeType: prepared.modelMimeType,
+    prompt,
+    feature: 'thumbnail_ai_teardrop',
+    meta: { intensity: clampedIntensity }
+  })
+
+  let finalBuffer = await restoreAlphaIfNeeded(aiResult.buffer, prepared.alphaChannelBuffer)
+  let outMime = 'image/png'
+
+  if (!prepared.alphaChannelBuffer) {
+    finalBuffer = await sharp(finalBuffer)
+      .png({ compressionLevel: 7 })
+      .toBuffer()
+  }
+
+  const outMeta = await sharp(finalBuffer).metadata()
+  return {
+    buffer: finalBuffer,
+    mimeType: outMime,
+    width: outMeta.width || prepared.origWidth,
+    height: outMeta.height || prepared.origHeight,
+    dataUrl: `data:${outMime};base64,${finalBuffer.toString('base64')}`,
+    provider: aiResult.provider,
+    model: aiResult.model
+  }
+}
+
+/**
+ * Turns a blurry or low-resolution photo into a crisp, ultra-sharp 4K studio-quality image
+ * using AI restoration + Lanczos3 4K scaling (3840px long edge).
+ */
+const enhancePhotoTo4k = async ({ imageBuffer, mimeType = 'image/jpeg' }) => {
+  const prepared = await prepareInputForAiEdit(imageBuffer)
+
+  const prompt = [
+    'Restore, deblur, and upscale this photo to ultra-sharp 4K professional DSLR studio photograph quality.',
+    'Completely eliminate motion blur, out-of-focus softness, pixelation, JPEG compression artifacts, and digital noise.',
+    'Recover crisp, natural high-resolution detail across the entire image: razor-sharp eyes and natural catchlights, realistic eyelashes, individual hair strands, authentic natural skin texture, and crisp clothing/fabric edges.',
+    'Apply subtle, balanced studio clarity and micro-contrast so the image pops cleanly on YouTube thumbnails without looking over-processed or plastic.',
+    'STRICT RULES: Preserve the EXACT same person, facial features, identity, expression, age, hair, clothing, pose, framing, lighting, and background. Do NOT invent new objects, change the face, or alter the composition. Do NOT add any text, letters, logos, or watermarks.'
+  ].join(' ')
+
+  const aiResult = await callPortraitImageEdit({
+    imageBuffer: prepared.modelInputBuffer,
+    mimeType: prepared.modelMimeType,
+    prompt,
+    feature: 'thumbnail_ai_enhance_4k',
+    meta: { targetResolution: '4K' }
+  })
+
+  // Compute exact 4K target dimensions (3840px on the longest side) preserving original aspect ratio
+  const aspect = prepared.origWidth / Math.max(1, prepared.origHeight)
+  const targetWidth = aspect >= 1 ? 3840 : Math.max(64, Math.round(3840 * aspect))
+  const targetHeight = aspect >= 1 ? Math.max(64, Math.round(3840 / aspect)) : 3840
+
+  const upscaledAi = await sharp(aiResult.buffer)
+    .resize(targetWidth, targetHeight, {
+      fit: 'fill',
+      kernel: sharp.kernel.lanczos3
+    })
+    .sharpen({ sigma: 0.9, m1: 0.8, m2: 1.6 })
+    .toBuffer()
+
+  let finalBuffer
+  let outMime
+
+  if (prepared.alphaChannelBuffer) {
+    finalBuffer = await restoreAlphaIfNeeded(upscaledAi, prepared.alphaChannelBuffer)
+    outMime = 'image/png'
+  } else {
+    finalBuffer = await sharp(upscaledAi)
+      .jpeg({ quality: 94, mozjpeg: true })
+      .toBuffer()
+    outMime = 'image/jpeg'
+  }
+
+  const outMeta = await sharp(finalBuffer).metadata()
+  return {
+    buffer: finalBuffer,
+    mimeType: outMime,
+    width: outMeta.width || targetWidth,
+    height: outMeta.height || targetHeight,
+    dataUrl: `data:${outMime};base64,${finalBuffer.toString('base64')}`,
+    provider: aiResult.provider,
+    model: aiResult.model
+  }
 }
 
 /**
@@ -173,8 +414,14 @@ const removeBackground = async ({ imageBuffer, mimeType = 'image/jpeg' }) => {
     'Keep crisp, clean edges around the hair and shoulders. Do NOT add any text or watermarks.'
   ].join(' ')
 
-  const greenBgBuffer = await callPortraitImageEdit({ imageBuffer, mimeType, prompt: greenPrompt })
-  return chromaKeyGreenToTransparent(greenBgBuffer)
+  const greenResult = await callPortraitImageEdit({
+    imageBuffer,
+    mimeType,
+    prompt: greenPrompt,
+    feature: 'thumbnail_ai_face_effect',
+    meta: { action: 'remove_bg' }
+  })
+  return chromaKeyGreenToTransparent(greenResult.buffer)
 }
 
 const prepareSubject = async ({
@@ -195,8 +442,14 @@ const prepareSubject = async ({
       : basePrompt
 
     try {
-      const styled = await callPortraitImageEdit({ imageBuffer: working, mimeType: workingMime, prompt: fullPrompt })
-      working = removeBg ? await chromaKeyGreenToTransparent(styled) : styled
+      const styledResult = await callPortraitImageEdit({
+        imageBuffer: working,
+        mimeType: workingMime,
+        prompt: fullPrompt,
+        feature: 'thumbnail_ai_face_effect',
+        meta: { removeBg }
+      })
+      working = removeBg ? await chromaKeyGreenToTransparent(styledResult.buffer) : styledResult.buffer
       workingMime = 'image/png'
     } catch (err) {
       warnings.push(`AI effect unavailable (${err.message}); applied local Sharp high-contrast dramatic grade.`)
@@ -688,6 +941,8 @@ const buildSplitThumbnail = async ({
 module.exports = {
   DEFAULT_SUBJECT_EFFECT_PROMPT,
   prepareSubject,
+  applyAiTeardrop,
+  enhancePhotoTo4k,
   buildCommentaryThumbnail,
   buildSplitThumbnail,
   listSavedThumbnails,

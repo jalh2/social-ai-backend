@@ -4,6 +4,8 @@ const CreatorKit = require('../models/creatorKitModel')
 const { CREATOR_KIT_DIR } = require('./creatorKitController')
 const {
   prepareSubject,
+  applyAiTeardrop,
+  enhancePhotoTo4k,
   buildCommentaryThumbnail,
   buildSplitThumbnail,
   listSavedThumbnails,
@@ -37,6 +39,48 @@ const processSubject = async (req, res) => {
     mimeType: result.mimeType,
     dataUrl: result.dataUrl,
     warning: result.warning
+  })
+}
+
+const aiTeardrop = async (req, res) => {
+  if (!req.file || !req.file.buffer) {
+    return res.status(400).json({ message: 'Please upload a subject photo.' })
+  }
+
+  const intensity = Number(req.body.intensity) || 0.8
+  const result = await applyAiTeardrop({
+    imageBuffer: req.file.buffer,
+    mimeType: req.file.mimetype,
+    intensity
+  })
+
+  return res.json({
+    mimeType: result.mimeType,
+    width: result.width,
+    height: result.height,
+    dataUrl: result.dataUrl,
+    provider: result.provider,
+    model: result.model
+  })
+}
+
+const aiEnhance4k = async (req, res) => {
+  if (!req.file || !req.file.buffer) {
+    return res.status(400).json({ message: 'Please upload a photo to enhance to 4K.' })
+  }
+
+  const result = await enhancePhotoTo4k({
+    imageBuffer: req.file.buffer,
+    mimeType: req.file.mimetype
+  })
+
+  return res.json({
+    mimeType: result.mimeType,
+    width: result.width,
+    height: result.height,
+    dataUrl: result.dataUrl,
+    provider: result.provider,
+    model: result.model
   })
 }
 
@@ -289,6 +333,8 @@ const removeThumbnail = (req, res) => {
 
 module.exports = {
   processSubject,
+  aiTeardrop,
+  aiEnhance4k,
   generateThumbnail,
   generateSplitThumbnail,
   extractStyle,
