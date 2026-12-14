@@ -17,6 +17,8 @@ const creatorKitRoutes = require('./routes/creatorKitRoutes')
 const usageRoutes = require('./routes/usageRoutes')
 const { autoLoginAdmin, attachTokenUser } = require('./middleware/auth')
 const { notFound, errorHandler } = require('./middleware/errorMiddleware')
+const { isApifyConfigured } = require('./utils/apifyClient')
+const { resolveProvider } = require('./utils/llmClient')
 
 connectDB()
 
@@ -74,7 +76,16 @@ app.get('/', (req, res) => {
 })
 
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() })
+  const llm = resolveProvider()
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    integrations: {
+      apifyConfigured: isApifyConfigured(),
+      llmConfigured: Boolean(llm.provider && llm.apiKey),
+      llmProvider: llm.provider || null
+    }
+  })
 })
 
 app.use('/api/users', userRoutes)

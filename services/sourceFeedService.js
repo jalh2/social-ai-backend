@@ -356,7 +356,8 @@ const getSourceFeed = async (source, platform = '') => {
     .sort({ fetchedAt: -1 })
     .lean()
 
-  const cachedPlatforms = snapshots.map(s => s.platform)
+  const availableSet = new Set(availablePlatforms.map(p => p.platform))
+  const cachedPlatforms = snapshots.map(s => s.platform).filter(p => availableSet.has(p))
   const targetPlatform = platform || cachedPlatforms[0] || availablePlatforms[0]?.platform || ''
   const snapshot = snapshots.find(s => s.platform === targetPlatform) || null
   const ranked = rankFeedItems(snapshot?.items || [])

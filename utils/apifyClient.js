@@ -18,7 +18,35 @@ const ENV_ACTOR_KEYS = {
   facebook: 'APIFY_FB_ACTOR'
 }
 
-const getApifyToken = () => String(process.env.APIFY_API_TOKEN || '').trim()
+const ACCEPTED_APIFY_TOKEN_KEYS = new Set([
+  'APIFY_API_TOKEN',
+  'APIFY_TOKEN',
+  'APIFY_API_KEY'
+])
+
+const cleanEnvTokenValue = (val = '') =>
+  String(val || '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim()
+
+const resolveApifyTokenInfo = () => {
+  for (const key of ACCEPTED_APIFY_TOKEN_KEYS) {
+    const direct = cleanEnvTokenValue(process.env[key])
+    if (direct) return { token: direct, envKey: key }
+  }
+  // Defend against accidental leading/trailing whitespace pasted into Render/hosting KEY fields
+  for (const [rawKey, rawVal] of Object.entries(process.env)) {
+    const normalizedKey = String(rawKey || '').trim().toUpperCase()
+    if (ACCEPTED_APIFY_TOKEN_KEYS.has(normalizedKey)) {
+      const cleaned = cleanEnvTokenValue(rawVal)
+      if (cleaned) return { token: cleaned, envKey: rawKey }
+    }
+  }
+  return { token: '', envKey: '' }
+}
+
+const getApifyToken = () => resolveApifyTokenInfo().token
 
 const isApifyConfigured = () => Boolean(getApifyToken())
 
@@ -143,7 +171,7 @@ const runActorSync = async (actorId, input = {}, options = {}) => {
     const data = await res.json()
     const items = Array.isArray(data) ? data : []
     recordApifyUsage({
-      actorId,
+      actorId: `dataset:${datasetId}`,
       itemCount: items.length
     })
     return items
@@ -194,7 +222,7 @@ const fetchDatasetItems = async (datasetId, options = {}) => {
     const data = await res.json()
     const items = Array.isArray(data) ? data : []
     recordApifyUsage({
-      actorId,
+      actorId: `dataset:${datasetId}`,
       itemCount: items.length
     })
     return items
@@ -256,6 +284,7 @@ const getApifyStatus = async ({ live = false } = {}) => {
 
 module.exports = {
   DEFAULT_ACTORS,
+  resolveApifyTokenInfo,
   isApifyConfigured,
   getActorId,
   runActorSync,

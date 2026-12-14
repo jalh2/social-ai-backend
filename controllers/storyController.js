@@ -5,6 +5,7 @@ const Script = require('../models/scriptModel')
 const { gatherStoryData, fetchSinglePostByUrl } = require('../services/aggregatorService')
 const { getSuggestedHeadlines } = require('../services/headlineFeedService')
 const { normalizeItem } = require('../utils/normalizeItem')
+const { isApifyConfigured } = require('../utils/apifyClient')
 
 const CACHE_TTL_MS = 30 * 60 * 1000
 
@@ -70,7 +71,13 @@ const researchTopic = async (req, res) => {
     }).sort({ createdAt: -1 })
 
     if (cached) {
-      return res.json({ ...cached.toObject(), fromCache: true })
+      const hadMissingTokenError =
+        isApifyConfigured() &&
+        Array.isArray(cached.adapterStatus) &&
+        cached.adapterStatus.some(st => String(st?.error || '').includes('APIFY_API_TOKEN is not configured'))
+      if (!hadMissingTokenError) {
+        return res.json({ ...cached.toObject(), fromCache: true })
+      }
     }
   }
 

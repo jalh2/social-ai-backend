@@ -18,6 +18,12 @@ services:
         sync: false
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
+      - key: APIFY_API_TOKEN
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: HF_TOKEN
+        sync: false
       - key: TWITTER_COOKIES
         sync: false
       - key: RSSHUB_ENABLED
