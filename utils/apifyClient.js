@@ -171,7 +171,7 @@ const runActorSync = async (actorId, input = {}, options = {}) => {
     const data = await res.json()
     const items = Array.isArray(data) ? data : []
     recordApifyUsage({
-      actorId: `dataset:${datasetId}`,
+      actorId,
       itemCount: items.length
     })
     return items
