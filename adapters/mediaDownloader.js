@@ -2,15 +2,23 @@ const { execFile } = require('child_process')
 const { promisify } = require('util')
 const path = require('path')
 const fs = require('fs')
+const os = require('os')
 const { Readable } = require('stream')
 const { pipeline } = require('stream/promises')
 const sharp = require('sharp')
+let ffmpegStaticPath = ''
+try {
+  ffmpegStaticPath = require('ffmpeg-static') || ''
+} catch {
+  ffmpegStaticPath = ''
+}
 const { isPrivateOrLocalHost, normalizeMediaSourceUrl } = require('../utils/handleValidator')
 const { isApifyConfigured, getActorId, runActorSync } = require('../utils/apifyClient')
 
 const execFileAsync = promisify(execFile)
 
 const CLIPS_DIR = path.join(__dirname, '..', 'uploads', 'clips')
+const BIN_DIR = path.join(__dirname, '..', 'uploads', '.bin')
 const TEMP_COOKIES_PATH = path.join(__dirname, '..', 'uploads', '.ytdlp-cookies.txt')
 
 const ALLOWED_DOMAINS = [
@@ -113,9 +121,61 @@ const getPlatformReferer = (platform = '') => {
   }
 }
 
+let cachedYtDlpBinary = ''
+let cachedYtDlpVersion = ''
+let ytDlpBootstrapPromise = null
+
+const resolveFfmpegBinary = () => {
+  const candidates = [
+    process.env.FFMPEG_PATH,
+    ffmpegStaticPath,
+    process.platform !== 'win32' ? '/usr/local/bin/ffmpeg' : '',
+    process.platform !== 'win32' ? '/usr/bin/ffmpeg' : ''
+  ].filter(Boolean)
+
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) {
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(cand, 0o755) } catch {}
+      }
+      return cand
+    }
+  }
+  return ''
+}
+
+const getStandaloneYtDlpAssetName = () => {
+  if (process.platform === 'win32') return 'yt-dlp.exe'
+  if (process.platform === 'darwin') return 'yt-dlp_macos'
+  if (process.arch === 'arm64') return 'yt-dlp_linux_aarch64'
+  return 'yt-dlp_linux'
+}
+
+const getManagedYtDlpPath = () => {
+  const exeName = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp'
+  try {
+    fs.mkdirSync(BIN_DIR, { recursive: true })
+    return path.join(BIN_DIR, exeName)
+  } catch {
+    const fallbackDir = path.join(os.tmpdir(), 'social-ai-bin')
+    fs.mkdirSync(fallbackDir, { recursive: true })
+    return path.join(fallbackDir, exeName)
+  }
+}
+
 const resolveYtDlpBinary = () => {
+  if (cachedYtDlpBinary) return cachedYtDlpBinary
   if (process.env.YTDLP_PATH && fs.existsSync(process.env.YTDLP_PATH)) {
     return process.env.YTDLP_PATH
+  }
+  const managed = path.join(BIN_DIR, process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp')
+  if (fs.existsSync(managed)) {
+    return managed
+  }
+  if (process.platform !== 'win32') {
+    for (const unixCand of ['/usr/local/bin/yt-dlp', '/usr/bin/yt-dlp']) {
+      if (fs.existsSync(unixCand)) return unixCand
+    }
   }
   const localAppData = process.env.LOCALAPPDATA || ''
   if (localAppData) {
@@ -128,6 +188,102 @@ const resolveYtDlpBinary = () => {
     }
   }
   return 'yt-dlp'
+}
+
+const probeBinaryVersion = async (binPath) => {
+  try {
+    const { stdout } = await execFileAsync(binPath, ['--version'], { timeout: 8000 })
+    const ver = String(stdout || '').trim()
+    return ver || ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Resolves a working yt-dlp binary, automatically downloading the standalone
+ * OS-native release binary (e.g. yt-dlp_linux on Render's Node runtime) if missing.
+ */
+const ensureYtDlpBinary = async () => {
+  if (cachedYtDlpBinary) {
+    if (cachedYtDlpBinary === 'yt-dlp' || fs.existsSync(cachedYtDlpBinary)) {
+      return cachedYtDlpBinary
+    }
+    cachedYtDlpBinary = ''
+  }
+
+  if (ytDlpBootstrapPromise) {
+    return ytDlpBootstrapPromise
+  }
+
+  ytDlpBootstrapPromise = (async () => {
+    // 1. Check explicit path, local cached binary, or OS standard locations first
+    const candidate = resolveYtDlpBinary()
+    const existingVer = await probeBinaryVersion(candidate)
+    if (existingVer) {
+      cachedYtDlpBinary = candidate
+      cachedYtDlpVersion = existingVer
+      return candidate
+    }
+
+    // 2. Download standalone self-contained yt-dlp binary (no Python needed on Render Node runtime)
+    const assetName = getStandaloneYtDlpAssetName()
+    const downloadUrl = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${assetName}`
+    const targetPath = getManagedYtDlpPath()
+    const tempPath = `${targetPath}.${Date.now()}.tmp`
+
+    const res = await fetch(downloadUrl, {
+      method: 'GET',
+      headers: { 'User-Agent': BROWSER_UA },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(60000)
+    })
+
+    if (!res.ok || !res.body) {
+      throw new Error(`Failed to auto-bootstrap yt-dlp (${assetName}): HTTP ${res.status}`)
+    }
+
+    const outStream = fs.createWriteStream(tempPath, { mode: 0o755 })
+    await pipeline(Readable.fromWeb(res.body), outStream)
+
+    const stats = fs.statSync(tempPath)
+    if (stats.size < 1_000_000) {
+      try { fs.unlinkSync(tempPath) } catch {}
+      throw new Error(`Downloaded yt-dlp binary (${assetName}) was unexpectedly small (${stats.size} bytes)`)
+    }
+
+    if (process.platform !== 'win32') {
+      fs.chmodSync(tempPath, 0o755)
+    }
+    fs.renameSync(tempPath, targetPath)
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(targetPath, 0o755) } catch {}
+    }
+
+    const ver = await probeBinaryVersion(targetPath)
+    if (!ver) {
+      throw new Error(`Bootstrapped yt-dlp binary at ${targetPath} failed --version check`)
+    }
+
+    cachedYtDlpBinary = targetPath
+    cachedYtDlpVersion = ver
+    return targetPath
+  })()
+
+  try {
+    return await ytDlpBootstrapPromise
+  } finally {
+    ytDlpBootstrapPromise = null
+  }
+}
+
+const getMediaToolsStatus = () => {
+  const ffmpegBin = resolveFfmpegBinary()
+  return {
+    ytDlpReady: Boolean(cachedYtDlpBinary),
+    ytDlpVersion: cachedYtDlpVersion || null,
+    ffmpegReady: Boolean(ffmpegBin)
+  }
 }
 
 const resolveCookiesFilePath = () => {
@@ -424,6 +580,11 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
       args.push('--js-runtimes', 'node')
     }
 
+    const ffmpegBin = resolveFfmpegBinary()
+    if (ffmpegBin) {
+      args.push('--ffmpeg-location', ffmpegBin)
+    }
+
     const referer = getPlatformReferer(platform)
     if (referer) {
       args.push('--add-header', `Referer:${referer}`)
@@ -441,7 +602,7 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
     return args
   }
 
-  const binary = resolveYtDlpBinary()
+  const binary = await ensureYtDlpBinary()
 
   try {
     await execFileAsync(binary, buildArgs(jsRuntimesFlagSupported), {
@@ -693,7 +854,10 @@ module.exports = {
   isAllowedMediaUrl,
   isSafePublicImageUrl,
   detectMediaPlatform,
+  resolveFfmpegBinary,
   resolveYtDlpBinary,
+  ensureYtDlpBinary,
+  getMediaToolsStatus,
   downloadClip,
   downloadImageAsset,
   deleteLocalClipFile

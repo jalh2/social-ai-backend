@@ -23,6 +23,7 @@ const { autoLoginAdmin, attachTokenUser } = require('./middleware/auth')
 const { notFound, errorHandler } = require('./middleware/errorMiddleware')
 const { isApifyConfigured } = require('./utils/apifyClient')
 const { resolveProvider } = require('./utils/llmClient')
+const { ensureYtDlpBinary, getMediaToolsStatus } = require('./adapters/mediaDownloader')
 
 connectDB()
 
@@ -81,6 +82,12 @@ app.get('/', (req, res) => {
 
 app.get('/api/health', (req, res) => {
   const llm = resolveProvider()
+  const mediaTools = getMediaToolsStatus()
+  const appEnvKeys = Object.keys(process.env)
+    .filter(k => /^(APIFY|GEMINI|GOOGLE|HF|MONGO|OPENAI|RSSHUB|TWITTER|YTDLP|AUTO_LOGIN)/i.test(k.trim()))
+    .sort()
+    .map(k => ({ key: k, hasValue: Boolean(String(process.env[k] || '').trim()) }))
+
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
@@ -93,12 +100,16 @@ app.get('/api/health', (req, res) => {
           gitCommit: (process.env.RENDER_GIT_COMMIT || '').slice(0, 7)
         }
       : null,
+    appEnvKeys,
     integrations: {
       apifyConfigured: isApifyConfigured(),
       llmConfigured: Boolean(llm.provider && llm.apiKey),
       llmProvider: llm.provider || null,
       googleConfigured: Boolean((process.env.GOOGLE_CLIENT_ID || '').trim()),
-      hfConfigured: Boolean((process.env.HF_TOKEN || '').trim())
+      hfConfigured: Boolean((process.env.HF_TOKEN || '').trim()),
+      ytDlpReady: mediaTools.ytDlpReady,
+      ytDlpVersion: mediaTools.ytDlpVersion,
+      ffmpegReady: mediaTools.ffmpegReady
     }
   })
 })
@@ -120,4 +131,8 @@ app.use(errorHandler)
 const port = process.env.PORT || 5000
 app.listen(port, () => {
   console.log(`Server running on port ${port}`)
+  // Warm up / auto-bootstrap standalone yt-dlp binary in the background (essential on Render Node runtime)
+  ensureYtDlpBinary()
+    .then(bin => console.log(`[mediaDownloader] yt-dlp ready (${bin})`))
+    .catch(err => console.warn(`[mediaDownloader] yt-dlp bootstrap deferred: ${err.message}`))
 })
