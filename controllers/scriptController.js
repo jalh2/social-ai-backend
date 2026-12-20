@@ -82,20 +82,27 @@ const generateScript = async (req, res) => {
 
 const listScripts = async (req, res) => {
   const filter = {}
+  if (req.session?.user?.role !== 'admin' && req.session?.user?.id) {
+    filter.userId = req.session.user.id
+  }
   if (req.query.storyId) {
     filter.storyId = req.query.storyId
   }
+  if (req.query.nicheId && String(req.query.nicheId).trim()) {
+    filter.nicheId = String(req.query.nicheId).trim()
+  }
 
   const scripts = await Script.find(filter)
-    .select('storyId title subtitle format contentFormat tone providerUsed modelUsed version beats createdAt updatedAt')
-    .sort({ createdAt: -1 })
-    .limit(30)
+    .select('storyId nicheId title subtitle format contentFormat tone providerUsed modelUsed version beats createdAt updatedAt')
+    .sort({ updatedAt: -1, createdAt: -1 })
+    .limit(40)
     .lean()
 
   return res.json(
     scripts.map(s => ({
       _id: s._id,
       storyId: s.storyId,
+      nicheId: s.nicheId || null,
       title: s.title,
       subtitle: s.subtitle || '',
       format: s.format,
