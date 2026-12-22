@@ -146,7 +146,23 @@ const applyOutlierMetrics = async (rawVideos, ytSources) => {
   return avgByChannel
 }
 
-const fetchYouTube = async ({ topic = '', sources = [], customHandles = [], limit = 16 } = {}) => {
+const mapHoursToYoutubeDateFilter = (hours = 0) => {
+  const h = Number(hours) || 0
+  if (h <= 0) return null
+  if (h <= 24) return 'today'
+  if (h <= 168) return 'week'
+  if (h <= 720) return 'month'
+  return 'year'
+}
+
+const fetchYouTube = async ({
+  topic = '',
+  sources = [],
+  customHandles = [],
+  limit = 16,
+  timeWindowHours = 0,
+  skipTranscripts = false
+} = {}) => {
   if (!isApifyConfigured()) {
     return {
       platform: 'youtube',
@@ -207,6 +223,10 @@ const fetchYouTube = async ({ topic = '', sources = [], customHandles = [], limi
   }
   if (cleanTopic) {
     actorInput.searchQueries = [cleanTopic]
+    const dateFilter = mapHoursToYoutubeDateFilter(timeWindowHours)
+    if (dateFilter) {
+      actorInput.dateFilter = dateFilter
+    }
   }
   if (startUrls.length > 0 && !cleanTopic) {
     actorInput.startUrls = startUrls
@@ -250,16 +270,18 @@ const fetchYouTube = async ({ topic = '', sources = [], customHandles = [], limi
     .slice(0, limit)
 
   // Fast free transcript enrichment via youtube-transcript-plus for top 3 items
-  await Promise.allSettled(
-    items.slice(0, 3).map(async (item) => {
-      if (item.transcript) return
-      const videoId = item.uid.replace(/^youtube:/, '')
-      const transcript = await tryFetchTranscript(videoId)
-      if (transcript) {
-        item.transcript = transcript
-      }
-    })
-  )
+  if (!skipTranscripts) {
+    await Promise.allSettled(
+      items.slice(0, 3).map(async (item) => {
+        if (item.transcript) return
+        const videoId = item.uid.replace(/^youtube:/, '')
+        const transcript = await tryFetchTranscript(videoId)
+        if (transcript) {
+          item.transcript = transcript
+        }
+      })
+    )
+  }
 
   return {
     platform: 'youtube',

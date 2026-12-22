@@ -106,7 +106,22 @@ const applyOutlierMetrics = async (rawPosts, sourceByHandle) => {
   return avgByHandle
 }
 
-const fetchTikTok = async ({ topic = '', sources = [], customHandles = [], limit = 20 } = {}) => {
+const mapHoursToTikTokDatePosted = (hours = 0) => {
+  const h = Number(hours) || 0
+  if (h <= 0) return '0'
+  if (h <= 24) return '1'
+  if (h <= 168) return '2'
+  if (h <= 720) return '3'
+  return '0'
+}
+
+const fetchTikTok = async ({
+  topic = '',
+  sources = [],
+  customHandles = [],
+  limit = 20,
+  timeWindowHours = 0
+} = {}) => {
   if (!isApifyConfigured()) {
     return {
       platform: 'tiktok',
@@ -159,9 +174,18 @@ const fetchTikTok = async ({ topic = '', sources = [], customHandles = [], limit
 
   if (profiles.length > 0) {
     actorInput.profiles = profiles
+    actorInput.profileSorting = 'latest'
+    const h = Number(timeWindowHours) || 0
+    if (h > 0) {
+      actorInput.oldestPostDateUnified = String(Math.max(1, Math.ceil(h / 24)))
+    }
   }
   if (topic && String(topic).trim()) {
     actorInput.searchQueries = [String(topic).trim()]
+    if (Number(timeWindowHours) > 0) {
+      actorInput.searchSection = '/video'
+      actorInput.searchDatePosted = mapHoursToTikTokDatePosted(timeWindowHours)
+    }
   }
 
   if (!actorInput.profiles && !actorInput.searchQueries) {

@@ -133,7 +133,21 @@ const applyOutlierMetrics = async (rawTweets, sourceByHandle) => {
   return avgByHandle
 }
 
-const fetchX = async ({ topic = '', sources = [], customHandles = [], limit = 20 } = {}) => {
+const formatSinceDate = (hours = 0) => {
+  const h = Number(hours) || 0
+  if (h <= 0) return ''
+  const d = new Date(Date.now() - h * 60 * 60 * 1000)
+  return d.toISOString().slice(0, 10)
+}
+
+const fetchX = async ({
+  topic = '',
+  sources = [],
+  customHandles = [],
+  limit = 20,
+  timeWindowHours = 0,
+  includeUnfilteredHandles = false
+} = {}) => {
   if (!isApifyConfigured()) {
     return {
       platform: 'x',
@@ -172,14 +186,21 @@ const fetchX = async ({ topic = '', sources = [], customHandles = [], limit = 20
     }
   }
 
+  const sinceDate = formatSinceDate(timeWindowHours)
+  const sinceSuffix = sinceDate ? ` since:${sinceDate}` : ''
+
   const searchTerms = []
   const cleanTopic = String(topic || '').trim()
   if (cleanTopic) {
-    searchTerms.push(cleanTopic)
+    searchTerms.push(`${cleanTopic}${sinceSuffix}`)
   }
   if (handles.length > 0) {
     const fromClause = handles.slice(0, 5).map(h => `from:${h}`).join(' OR ')
-    searchTerms.push(cleanTopic ? `(${fromClause}) ${cleanTopic}` : fromClause)
+    if (cleanTopic && !includeUnfilteredHandles) {
+      searchTerms.push(`(${fromClause}) ${cleanTopic}${sinceSuffix}`)
+    } else {
+      searchTerms.push(`(${fromClause})${sinceSuffix}`)
+    }
   }
 
   if (searchTerms.length === 0) {

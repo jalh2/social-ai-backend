@@ -303,9 +303,24 @@ const createStoryFromPosts = async (req, res) => {
 
 const listHeadlines = async (req, res) => {
   const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1'
-  const limit = Math.min(40, Math.max(6, Number(req.query.limit) || 24))
+  const limit = Math.min(60, Math.max(6, Number(req.query.limit) || 36))
   const nicheId = req.query.nicheId ? String(req.query.nicheId).trim() : null
-  const data = await getSuggestedHeadlines({ nicheId, forceRefresh, limit })
+  const rawWindow = req.query.timeWindowHours
+  const timeWindowHours = (rawWindow === '0' || rawWindow === 0)
+    ? 0
+    : (rawWindow !== undefined && rawWindow !== '' ? Number(rawWindow) : 168)
+  const rawSocial = String(req.query.includeSocial || 'live').toLowerCase()
+  const includeSocial = rawSocial === 'false' || rawSocial === 'none'
+    ? 'none'
+    : (rawSocial === 'cached' ? 'cached' : 'live')
+
+  const data = await getSuggestedHeadlines({
+    nicheId,
+    forceRefresh,
+    limit,
+    timeWindowHours,
+    includeSocial
+  })
   return res.json(data)
 }
 
