@@ -22,6 +22,15 @@ const usageEventSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  apifyRunId: {
+    type: String,
+    index: true,
+    sparse: true
+  },
+  runStatus: {
+    type: String,
+    default: ''
+  },
   inputTokens: {
     type: Number,
     default: 0
@@ -41,6 +50,10 @@ const usageEventSchema = new mongoose.Schema({
   estimatedCostUsd: {
     type: Number,
     default: 0
+  },
+  actualCostUsd: {
+    type: Number,
+    default: null
   },
   isEstimate: {
     type: Boolean,

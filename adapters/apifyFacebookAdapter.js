@@ -2,8 +2,8 @@ const TrackedSource = require('../models/trackedSourceModel')
 const { isApifyConfigured, getActorId, runActorSync } = require('../utils/apifyClient')
 const { normalizeItem, computeOutlierRatio } = require('../utils/normalizeItem')
 
-const MAX_PAGES_PER_RUN = 5
-const RESULTS_PER_PAGE = 5
+const MAX_PAGES_PER_RUN = 4
+const RESULTS_PER_PAGE = 4
 
 const cleanHandle = (h = '') =>
   String(h || '')
@@ -173,11 +173,12 @@ const fetchFacebook = async ({ topic = '', sources = [], customHandles = [], lim
 
   const startUrls = pages.map(p => ({ url: `https://www.facebook.com/${p}` }))
   const actorId = getActorId('facebook')
+  // Note: In apify/facebook-posts-scraper, resultsLimit applies PER page URL in startUrls
   const rawPosts = await runActorSync(
     actorId,
     {
       startUrls,
-      resultsLimit: Math.min(20, pages.length * RESULTS_PER_PAGE)
+      resultsLimit: RESULTS_PER_PAGE
     },
     { timeoutSecs: 38, maxItems: pages.length * RESULTS_PER_PAGE }
   )

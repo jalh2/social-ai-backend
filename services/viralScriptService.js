@@ -2,6 +2,7 @@ const fs = require('fs')
 const path = require('path')
 const { generateStructuredJson, resolveProvider } = require('../utils/llmClient')
 const { ALLOWED_LEVERS } = require('../models/viralScriptModel')
+const { recordLlmUsage } = require('./usageTrackerService')
 
 const LEVER_LABELS = {
   trending: '1. Trending / Timely',
@@ -222,6 +223,19 @@ const tryGeminiMultimodalAnalysis = async ({ systemPrompt, userPrompt, localClip
   const data = await res.json().catch(() => null)
   const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text
   if (!rawText) return null
+
+  const usage = data?.usageMetadata || {}
+  const hasExactTokens = Boolean(usage.promptTokenCount || usage.candidatesTokenCount)
+  recordLlmUsage({
+    provider,
+    model,
+    feature: 'viral_script',
+    category: 'vision',
+    inputTokens: usage.promptTokenCount || Math.ceil((String(systemPrompt).length + String(userPrompt).length) / 4) + 2500,
+    outputTokens: usage.candidatesTokenCount || Math.ceil(String(rawText).length / 4),
+    isEstimate: !hasExactTokens,
+    meta: { multimodalVideo: true }
+  })
 
   return {
     data: JSON.parse(rawText),

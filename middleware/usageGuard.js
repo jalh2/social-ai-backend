@@ -1,5 +1,9 @@
 const UsageRecord = require('../models/usageRecordModel')
-const { getPlanById, USAGE_LIMITS_ENFORCED } = require('../config/plans')
+const UsageEvent = require('../models/usageEventModel')
+const Script = require('../models/scriptModel')
+const ViralScript = require('../models/viralScriptModel')
+const DownloadedClip = require('../models/downloadedClipModel')
+const { getAllPlans, getPlanById, USAGE_LIMITS_ENFORCED } = require('../config/plans')
 
 const getCurrentPeriodKey = (date = new Date()) => {
   const year = date.getUTCFullYear()
@@ -7,12 +11,43 @@ const getCurrentPeriodKey = (date = new Date()) => {
   return `${year}-${month}`
 }
 
+const getStartOfCurrentUtcMonth = (date = new Date()) =>
+  new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1, 0, 0, 0))
+
 const DEFAULT_METRICS = {
   apifyCrawls: 0,
   scriptGenerations: 0,
   viralAnalyses: 0,
   thumbnailGenerations: 0,
   clipDownloads: 0
+}
+
+/**
+ * Computes real current-cycle usage counts from live collections + synced UsageEvents
+ * so Plan & Quotas meters stay accurate alongside manual counters.
+ */
+const computeLiveCycleMetrics = async (userId) => {
+  const monthStart = getStartOfCurrentUtcMonth()
+  const userFilter = userId ? { $or: [{ userId }, { userId: null }] } : {}
+
+  try {
+    const [apifyCount, scriptCount, viralCount, thumbCount, clipCount] = await Promise.all([
+      UsageEvent.countDocuments({ category: 'apify', createdAt: { $gte: monthStart } }),
+      Script.countDocuments({ ...userFilter, createdAt: { $gte: monthStart } }),
+      ViralScript.countDocuments({ ...userFilter, createdAt: { $gte: monthStart } }),
+      UsageEvent.countDocuments({ category: 'image_gen', createdAt: { $gte: monthStart } }),
+      DownloadedClip.countDocuments({ createdAt: { $gte: monthStart } })
+    ])
+    return {
+      apifyCrawls: apifyCount,
+      scriptGenerations: scriptCount,
+      viralAnalyses: viralCount,
+      thumbnailGenerations: thumbCount,
+      clipDownloads: clipCount
+    }
+  } catch {
+    return { ...DEFAULT_METRICS }
+  }
 }
 
 /**
@@ -28,12 +63,18 @@ const getUserEntitlements = async (userDoc) => {
   const plan = getPlanById(subscription.planId)
   const periodKey = getCurrentPeriodKey()
 
-  let usage = { ...DEFAULT_METRICS }
+  let storedUsage = { ...DEFAULT_METRICS }
   if (userDoc?._id) {
     const record = await UsageRecord.findOne({ userId: userDoc._id, periodKey }).lean()
     if (record?.metrics) {
-      usage = { ...DEFAULT_METRICS, ...record.metrics }
+      storedUsage = { ...DEFAULT_METRICS, ...record.metrics }
     }
+  }
+
+  const liveUsage = await computeLiveCycleMetrics(userDoc?._id || null)
+  const usage = {}
+  for (const key of Object.keys(DEFAULT_METRICS)) {
+    usage[key] = Math.max(Number(storedUsage[key] || 0), Number(liveUsage[key] || 0))
   }
 
   const remaining = {}
@@ -51,6 +92,7 @@ const getUserEntitlements = async (userDoc) => {
     billingEnabled: false,
     periodKey,
     plan,
+    availablePlans: typeof getAllPlans === 'function' ? getAllPlans() : [],
     subscription,
     usage,
     limits: plan.limits,

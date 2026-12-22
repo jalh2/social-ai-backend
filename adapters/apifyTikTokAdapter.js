@@ -177,7 +177,8 @@ const fetchTikTok = async ({
     actorInput.profileSorting = 'latest'
     const h = Number(timeWindowHours) || 0
     if (h > 0) {
-      actorInput.oldestPostDateUnified = String(Math.max(1, Math.ceil(h / 24)))
+      const days = Math.max(1, Math.ceil(h / 24))
+      actorInput.oldestPostDateUnified = `${days} day${days === 1 ? '' : 's'}`
     }
   }
   if (topic && String(topic).trim()) {

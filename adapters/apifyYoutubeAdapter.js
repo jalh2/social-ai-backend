@@ -146,6 +146,118 @@ const applyOutlierMetrics = async (rawVideos, ytSources) => {
   return avgByChannel
 }
 
+const parseRelativeAgoToDate = (agoStr = '') => {
+  const s = String(agoStr || '').trim().toLowerCase()
+  if (!s) return new Date()
+  const match = s.match(/(\d+)\s*(second|minute|hour|day|week|month|year)s?\s+ago/i)
+  if (!match) return new Date()
+  const num = Number(match[1]) || 0
+  const unit = match[2].toLowerCase()
+  const multMs = {
+    second: 1000,
+    minute: 60 * 1000,
+    hour: 3600 * 1000,
+    day: 24 * 3600 * 1000,
+    week: 7 * 24 * 3600 * 1000,
+    month: 30 * 24 * 3600 * 1000,
+    year: 365 * 24 * 3600 * 1000
+  }[unit] || 0
+  return new Date(Date.now() - num * multMs)
+}
+
+/**
+ * Zero-cost ($0, ~1.2s) YouTube trending discovery via `yt-search`.
+ * Used automatically whenever Apify is unconfigured, over monthly quota, or times out.
+ */
+const fetchYouTubeViaYtSearch = async ({
+  topic = '',
+  sources = [],
+  limit = 12,
+  timeWindowHours = 168
+} = {}) => {
+  try {
+    const yts = require('yt-search')
+    const ytSources = (sources || [])
+      .filter(s => s.isActive !== false && (s.handles?.youtube || s.category === 'podcasts' || s.category === 'culture'))
+      .sort((a, b) => (Number(b.weight) || 1) - (Number(a.weight) || 1))
+
+    const queries = []
+    const cleanTopic = String(topic || '').trim()
+    if (cleanTopic) queries.push(cleanTopic)
+    for (const s of ytSources.slice(0, 2)) {
+      if (s.name && !queries.includes(s.name)) queries.push(s.name)
+    }
+    if (queries.length === 0) return []
+
+    const settled = await Promise.allSettled(
+      queries.slice(0, 3).map(q =>
+        Promise.race([
+          yts({ query: q }),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('yt-search timeout')), 6000))
+        ])
+      )
+    )
+
+    const rawVideos = settled
+      .filter(r => r.status === 'fulfilled')
+      .flatMap(r => (Array.isArray(r.value?.videos) ? r.value.videos.slice(0, 8) : []))
+
+    const cutoffMs = Number(timeWindowHours) > 0
+      ? Date.now() - Number(timeWindowHours) * 3600 * 1000
+      : 0
+
+    const seenIds = new Set()
+    const mapped = []
+
+    for (const v of rawVideos) {
+      const vid = String(v.videoId || '').trim()
+      if (!vid || seenIds.has(vid)) continue
+      seenIds.add(vid)
+
+      const pubDate = parseRelativeAgoToDate(v.ago || v.timestamp || '')
+      if (cutoffMs > 0 && pubDate.getTime() < cutoffMs) continue
+
+      const authorHandle = cleanChannelHandle(v.author?.url || v.author?.name || '')
+      const chanLower = String(v.author?.name || authorHandle || '').toLowerCase()
+      const matchedSource = ytSources.find(s => {
+        const h = cleanChannelHandle(s.handles?.youtube).toLowerCase()
+        const n = String(s.name || '').toLowerCase()
+        return (h && chanLower.includes(h)) || (n && chanLower === n)
+      }) || null
+
+      const views = Number(v.views || 0)
+      const storedAvg = Number(matchedSource?.baselineMetrics?.avgViews || 0)
+
+      mapped.push(
+        normalizeItem({
+          platform: 'youtube',
+          id: vid,
+          sourceName: matchedSource ? matchedSource.name : (v.author?.name || 'YouTube'),
+          authorHandle: authorHandle ? `@${authorHandle}` : (v.author?.name || ''),
+          title: v.title || '',
+          text: v.description || v.title || '',
+          thumbnailUrl: v.thumbnail || v.image || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+          url: v.url || `https://www.youtube.com/watch?v=${vid}`,
+          publishedAt: pubDate,
+          metrics: { views, likes: 0, comments: 0, reposts: 0 },
+          mediaType: 'video',
+          mediaUrl: v.url || `https://www.youtube.com/watch?v=${vid}`,
+          durationSec: Number(v.seconds || 0),
+          creatorAvgViews: storedAvg,
+          outlierRatio: computeOutlierRatio(views, storedAvg),
+          matchedFrom: matchedSource ? 'curated' : 'topic_search',
+          sourceWeight: matchedSource ? (Number(matchedSource.weight) || 1) + 0.15 : 0.95
+        })
+      )
+      if (mapped.length >= limit) break
+    }
+
+    return mapped
+  } catch {
+    return []
+  }
+}
+
 const mapHoursToYoutubeDateFilter = (hours = 0) => {
   const h = Number(hours) || 0
   if (h <= 0) return null
@@ -164,12 +276,15 @@ const fetchYouTube = async ({
   skipTranscripts = false
 } = {}) => {
   if (!isApifyConfigured()) {
+    const fallbackItems = await fetchYouTubeViaYtSearch({ topic, sources, limit, timeWindowHours })
     return {
       platform: 'youtube',
-      ok: false,
-      items: [],
-      error: 'APIFY_API_TOKEN is not configured',
-      note: 'Set APIFY_API_TOKEN in backend/.env to crawl YouTube via Apify.'
+      ok: fallbackItems.length > 0,
+      items: fallbackItems,
+      error: fallbackItems.length > 0 ? '' : 'APIFY_API_TOKEN is not configured',
+      note: fallbackItems.length > 0
+        ? `Loaded ${fallbackItems.length} YouTube videos via free yt-search.`
+        : 'Set APIFY_API_TOKEN in backend/.env to crawl YouTube via Apify.'
     }
   }
 
@@ -221,17 +336,15 @@ const fetchYouTube = async ({
     maxResultsShorts: 4,
     maxResultStreams: 0
   }
+  // Avoid combining searchQueries + channel startUrls in one run (causes 38s container timeouts)
   if (cleanTopic) {
     actorInput.searchQueries = [cleanTopic]
     const dateFilter = mapHoursToYoutubeDateFilter(timeWindowHours)
     if (dateFilter) {
       actorInput.dateFilter = dateFilter
     }
-  }
-  if (startUrls.length > 0 && !cleanTopic) {
-    actorInput.startUrls = startUrls
   } else if (startUrls.length > 0) {
-    actorInput.startUrls = startUrls.slice(0, 2)
+    actorInput.startUrls = startUrls
   }
 
   if (!actorInput.searchQueries && !actorInput.startUrls) {
@@ -244,10 +357,25 @@ const fetchYouTube = async ({
   }
 
   const actorId = getActorId('youtube')
-  const rawVideos = await runActorSync(actorId, actorInput, {
-    timeoutSecs: 38,
-    maxItems: Math.max(16, limit + 4)
-  })
+  let rawVideos = []
+  try {
+    rawVideos = await runActorSync(actorId, actorInput, {
+      timeoutSecs: 35,
+      maxItems: Math.max(14, limit + 2)
+    })
+  } catch (apifyErr) {
+    const freeFallback = await fetchYouTubeViaYtSearch({ topic, sources, limit, timeWindowHours })
+    if (freeFallback.length > 0) {
+      return {
+        platform: 'youtube',
+        ok: true,
+        items: freeFallback,
+        error: '',
+        note: `Loaded ${freeFallback.length} YouTube videos via free yt-search (${apifyErr.code || 'Apify fallback'}).`
+      }
+    }
+    throw apifyErr
+  }
 
   const avgByChannel = await applyOutlierMetrics(rawVideos, ytSources)
   const customSet = new Set(cleanCustom.map(h => h.toLowerCase()))
@@ -322,6 +450,7 @@ const fetchYouTubeUrl = async (url) => {
 module.exports = {
   fetchYouTube,
   fetchYouTubeUrl,
+  fetchYouTubeViaYtSearch,
   mapRawYouTubeVideo,
   tryFetchTranscript
 }
