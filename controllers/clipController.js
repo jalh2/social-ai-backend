@@ -268,12 +268,23 @@ const listClips = async (req, res) => {
   const clips = await DownloadedClip.find(filter).sort({ createdAt: -1 }).limit(60).lean()
 
   // Reflect actual disk presence so wiped ephemeral container files never masquerade as playable
+  const now = Date.now()
   const checked = clips.map(c => {
     if (c.status === 'ready' && !hasLocalClipFile(c)) {
       return {
         ...c,
         status: 'failed',
         error: 'Local media file was cleared after a server restart. Click Retry to re-download.'
+      }
+    }
+    if (
+      c.status === 'downloading' &&
+      now - new Date(c.updatedAt || c.createdAt || 0).getTime() > 3 * 60 * 1000
+    ) {
+      return {
+        ...c,
+        status: 'failed',
+        error: 'Download was interrupted by a server timeout or restart. Click Retry to re-download.'
       }
     }
     return c
@@ -284,19 +295,41 @@ const listClips = async (req, res) => {
 
 const serveClipFile = async (req, res) => {
   const clip = await DownloadedClip.findById(req.params.id)
-  if (!clip || !clip.fileName) {
-    return res.status(404).json({ message: 'Clip file not found.' })
+  if (!clip) {
+    return res.status(404).json({ message: 'Clip record not found.' })
   }
 
-  const safeName = path.basename(clip.fileName)
-  const filePath = path.join(CLIPS_DIR, safeName)
-  if (!fs.existsSync(filePath)) {
-    if (clip.status === 'ready') {
-      clip.status = 'failed'
-      clip.error = 'Clip file missing on disk after restart. Click Retry to re-download.'
-      await clip.save().catch(() => {})
+  let safeName = clip.fileName ? path.basename(clip.fileName) : ''
+  let filePath = safeName ? path.join(CLIPS_DIR, safeName) : ''
+
+  // Transparently auto-restore clip on demand if ephemeral container disk was cleared on Render restart
+  if ((!safeName || !fs.existsSync(filePath)) && clip.sourceUrl) {
+    const cleanUrl = String(clip.sourceUrl).trim()
+    const outcome = await executeClipDownload({
+      existingDoc: clip,
+      storyId: clip.storyId,
+      userId: clip.userId || req.session?.user?.id,
+      sourceUid: clip.sourceUid,
+      cleanUrl,
+      normalizedUrl: clip.normalizedUrl || normalizeMediaSourceUrl(cleanUrl),
+      directMediaUrl: clip.directMediaUrl || '',
+      thumbnailUrl: clip.thumbnailUrl || '',
+      mediaType: clip.mediaType || '',
+      preferImage: clip.assetKind === 'image',
+      allowImageFallback: true,
+      title: clip.title || cleanUrl
+    })
+
+    if (outcome.ok && outcome.clip?.fileName) {
+      safeName = path.basename(outcome.clip.fileName)
+      filePath = path.join(CLIPS_DIR, safeName)
     }
-    return res.status(404).json({ message: 'Clip file missing on disk. Re-download or click Retry.' })
+  }
+
+  if (!safeName || !fs.existsSync(filePath)) {
+    return res.status(404).json({
+      message: clip.error || 'Clip file missing on disk. Click Retry in Clips Library to re-download.'
+    })
   }
 
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')

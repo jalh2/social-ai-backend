@@ -18,7 +18,8 @@ const { isApifyConfigured, getActorId, runActorSync } = require('../utils/apifyC
 const execFileAsync = promisify(execFile)
 
 const CLIPS_DIR = path.join(__dirname, '..', 'uploads', 'clips')
-const BIN_DIR = path.join(__dirname, '..', 'uploads', '.bin')
+const PRIMARY_BIN_DIR = path.join(__dirname, '..', '.bin')
+const FALLBACK_BIN_DIR = path.join(__dirname, '..', 'uploads', '.bin')
 const TEMP_COOKIES_PATH = path.join(__dirname, '..', 'uploads', '.ytdlp-cookies.txt')
 
 const ALLOWED_DOMAINS = [
@@ -55,6 +56,7 @@ const BROWSER_UA =
 
 const MAX_VIDEO_BYTES = 250 * 1024 * 1024 // 250 MB
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024  // 25 MB
+const MAX_BINARY_AGE_DAYS = 150
 
 const matchesDomainList = (host, list) =>
   list.some(d => host === d || host.endsWith(`.${d}`))
@@ -121,9 +123,31 @@ const getPlatformReferer = (platform = '') => {
   }
 }
 
-let cachedYtDlpBinary = ''
-let cachedYtDlpVersion = ''
+let cachedRunner = null
+let cachedPython3Cmd = null
 let ytDlpBootstrapPromise = null
+
+const buildExecEnv = () => {
+  const nodeDir = path.dirname(process.execPath)
+  const sep = process.platform === 'win32' ? ';' : ':'
+  const currentPath = process.env.PATH || process.env.Path || ''
+  const nextPath = currentPath.includes(nodeDir) ? currentPath : `${nodeDir}${sep}${currentPath}`
+
+  const env = {
+    ...process.env,
+    PATH: nextPath
+  }
+  if (process.platform !== 'win32') {
+    const writableTmp = path.join(os.tmpdir(), 'social-ai-ytdlp-tmp')
+    try {
+      fs.mkdirSync(writableTmp, { recursive: true })
+      env.TMPDIR = writableTmp
+    } catch {
+      // keep default TMPDIR
+    }
+  }
+  return env
+}
 
 const resolveFfmpegBinary = () => {
   const candidates = [
@@ -144,6 +168,63 @@ const resolveFfmpegBinary = () => {
   return ''
 }
 
+const resolveWritableBinDir = () => {
+  for (const dir of [PRIMARY_BIN_DIR, FALLBACK_BIN_DIR, path.join(os.tmpdir(), 'social-ai-bin')]) {
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      const probeFile = path.join(dir, `.write-test-${process.pid}`)
+      fs.writeFileSync(probeFile, 'ok')
+      fs.unlinkSync(probeFile)
+      return dir
+    } catch {
+      // try next directory
+    }
+  }
+  return os.tmpdir()
+}
+
+const probePython3 = async () => {
+  if (process.platform === 'win32') return ''
+  if (cachedPython3Cmd !== null) return cachedPython3Cmd
+
+  for (const cmd of ['python3', '/usr/bin/python3', '/usr/local/bin/python3']) {
+    try {
+      const { stdout } = await execFileAsync(cmd, ['--version'], { timeout: 6000 })
+      if (/python\s+3\./i.test(String(stdout || ''))) {
+        cachedPython3Cmd = cmd
+        return cmd
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  cachedPython3Cmd = ''
+  return ''
+}
+
+const isVersionRecentEnough = (verStr = '') => {
+  const m = String(verStr || '').trim().match(/^(\d{4})\.(\d{2})\.(\d{2})/)
+  if (!m) return true
+  const releaseDate = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])))
+  if (Number.isNaN(releaseDate.getTime())) return true
+  const ageDays = (Date.now() - releaseDate.getTime()) / (24 * 3600 * 1000)
+  return ageDays <= MAX_BINARY_AGE_DAYS
+}
+
+const probeRunnerVersion = async (cmd, prefixArgs = [], timeoutMs = 25000) => {
+  try {
+    const { stdout } = await execFileAsync(cmd, [...prefixArgs, '--version'], {
+      timeout: timeoutMs,
+      env: buildExecEnv()
+    })
+    const ver = String(stdout || '').trim().split(/\r?\n/)[0].trim()
+    return { ok: Boolean(ver), version: ver, error: '' }
+  } catch (err) {
+    const detail = String(err?.stderr || err?.message || 'exec failed').trim().slice(0, 220)
+    return { ok: false, version: '', error: detail }
+  }
+}
+
 const getStandaloneYtDlpAssetName = () => {
   if (process.platform === 'win32') return 'yt-dlp.exe'
   if (process.platform === 'darwin') return 'yt-dlp_macos'
@@ -151,65 +232,56 @@ const getStandaloneYtDlpAssetName = () => {
   return 'yt-dlp_linux'
 }
 
-const getManagedYtDlpPath = () => {
-  const exeName = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp'
-  try {
-    fs.mkdirSync(BIN_DIR, { recursive: true })
-    return path.join(BIN_DIR, exeName)
-  } catch {
-    const fallbackDir = path.join(os.tmpdir(), 'social-ai-bin')
-    fs.mkdirSync(fallbackDir, { recursive: true })
-    return path.join(fallbackDir, exeName)
-  }
-}
+const downloadGitHubAsset = async (assetName, targetPath, minBytes = 1_000_000) => {
+  const downloadUrl = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${assetName}`
+  const tempPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`
 
-const resolveYtDlpBinary = () => {
-  if (cachedYtDlpBinary) return cachedYtDlpBinary
-  if (process.env.YTDLP_PATH && fs.existsSync(process.env.YTDLP_PATH)) {
-    return process.env.YTDLP_PATH
+  const res = await fetch(downloadUrl, {
+    method: 'GET',
+    headers: { 'User-Agent': BROWSER_UA },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(60000)
+  })
+
+  if (!res.ok || !res.body) {
+    throw new Error(`Failed to download ${assetName} from GitHub: HTTP ${res.status}`)
   }
-  const managed = path.join(BIN_DIR, process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp')
-  if (fs.existsSync(managed)) {
-    return managed
+
+  const outStream = fs.createWriteStream(tempPath, { mode: 0o755 })
+  await pipeline(Readable.fromWeb(res.body), outStream)
+
+  const stats = fs.statSync(tempPath)
+  if (stats.size < minBytes) {
+    try { fs.unlinkSync(tempPath) } catch {}
+    throw new Error(`Downloaded ${assetName} was unexpectedly small (${stats.size} bytes)`)
   }
+
   if (process.platform !== 'win32') {
-    for (const unixCand of ['/usr/local/bin/yt-dlp', '/usr/bin/yt-dlp']) {
-      if (fs.existsSync(unixCand)) return unixCand
-    }
+    try { fs.chmodSync(tempPath, 0o755) } catch {}
   }
-  const localAppData = process.env.LOCALAPPDATA || ''
-  if (localAppData) {
-    const candidates = [
-      path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'yt-dlp.exe'),
-      path.join(localAppData, 'Microsoft', 'WinGet', 'Packages', 'yt-dlp.yt-dlp_Microsoft.Winget.Source_8wekyb3d8bbwe', 'yt-dlp.exe')
-    ]
-    for (const c of candidates) {
-      if (fs.existsSync(c)) return c
-    }
-  }
-  return 'yt-dlp'
-}
-
-const probeBinaryVersion = async (binPath) => {
   try {
-    const { stdout } = await execFileAsync(binPath, ['--version'], { timeout: 8000 })
-    const ver = String(stdout || '').trim()
-    return ver || ''
-  } catch {
-    return ''
+    if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath)
+  } catch {}
+  fs.renameSync(tempPath, targetPath)
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(targetPath, 0o755) } catch {}
   }
 }
 
 /**
- * Resolves a working yt-dlp binary, automatically downloading the standalone
- * OS-native release binary (e.g. yt-dlp_linux on Render's Node runtime) if missing.
+ * Resolves a verified, up-to-date yt-dlp runner:
+ *  - On Linux/macOS (including Render's Native Node runtime): prefers `python3` + the 3 MB `yt-dlp`
+ *    zipapp (~0.3s startup even on 0.1 vCPU, immune to `/tmp` or `/opt` `noexec` PyInstaller failures).
+ *  - Falls back to standalone OS-native binary (`yt-dlp.exe` on Windows, `yt-dlp_linux` if python3 missing)
+ *    with a 35s cold-probe timeout and automatic stale-binary replacement.
  */
-const ensureYtDlpBinary = async () => {
-  if (cachedYtDlpBinary) {
-    if (cachedYtDlpBinary === 'yt-dlp' || fs.existsSync(cachedYtDlpBinary)) {
-      return cachedYtDlpBinary
+const ensureYtDlpRunner = async () => {
+  if (cachedRunner) {
+    const fileToCheck = cachedRunner.filePath
+    if (!fileToCheck || fs.existsSync(fileToCheck)) {
+      return cachedRunner
     }
-    cachedYtDlpBinary = ''
+    cachedRunner = null
   }
 
   if (ytDlpBootstrapPromise) {
@@ -217,57 +289,137 @@ const ensureYtDlpBinary = async () => {
   }
 
   ytDlpBootstrapPromise = (async () => {
-    // 1. Check explicit path, local cached binary, or OS standard locations first
-    const candidate = resolveYtDlpBinary()
-    const existingVer = await probeBinaryVersion(candidate)
-    if (existingVer) {
-      cachedYtDlpBinary = candidate
-      cachedYtDlpVersion = existingVer
-      return candidate
+    const py3 = await probePython3()
+
+    // 1. Explicit YTDLP_PATH override in .env
+    if (process.env.YTDLP_PATH && fs.existsSync(process.env.YTDLP_PATH)) {
+      const p = process.env.YTDLP_PATH
+      const probe = await probeRunnerVersion(p, [], 25000)
+      if (probe.ok) {
+        cachedRunner = { cmd: p, prefixArgs: [], filePath: p, displayPath: p, version: probe.version }
+        return cachedRunner
+      }
+      if (py3) {
+        const pyProbe = await probeRunnerVersion(py3, [p], 20000)
+        if (pyProbe.ok) {
+          cachedRunner = { cmd: py3, prefixArgs: [p], filePath: p, displayPath: `${py3} ${p}`, version: pyProbe.version }
+          return cachedRunner
+        }
+      }
     }
 
-    // 2. Download standalone self-contained yt-dlp binary (no Python needed on Render Node runtime)
+    // 2. Managed `.bin` directory (populated by `postinstall` or previous runtime bootstrap)
+    const binDirs = [PRIMARY_BIN_DIR, FALLBACK_BIN_DIR, path.join(os.tmpdir(), 'social-ai-bin')]
+    for (const dir of binDirs) {
+      if (py3) {
+        const zipPath = path.join(dir, 'yt-dlp-zipapp')
+        if (fs.existsSync(zipPath)) {
+          const probe = await probeRunnerVersion(py3, [zipPath], 20000)
+          if (probe.ok && isVersionRecentEnough(probe.version)) {
+            cachedRunner = {
+              cmd: py3,
+              prefixArgs: [zipPath],
+              filePath: zipPath,
+              displayPath: `${py3} ${zipPath}`,
+              version: probe.version
+            }
+            return cachedRunner
+          }
+        }
+      }
+
+      const binName = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp'
+      const binPath = path.join(dir, binName)
+      if (fs.existsSync(binPath)) {
+        // If python3 is available and binPath happens to be a zipapp, test via python3 first (fast & noexec-safe)
+        if (py3) {
+          const pyProbe = await probeRunnerVersion(py3, [binPath], 15000)
+          if (pyProbe.ok && isVersionRecentEnough(pyProbe.version)) {
+            cachedRunner = {
+              cmd: py3,
+              prefixArgs: [binPath],
+              filePath: binPath,
+              displayPath: `${py3} ${binPath}`,
+              version: pyProbe.version
+            }
+            return cachedRunner
+          }
+        }
+        const directProbe = await probeRunnerVersion(binPath, [], 30000)
+        if (directProbe.ok && isVersionRecentEnough(directProbe.version)) {
+          cachedRunner = {
+            cmd: binPath,
+            prefixArgs: [],
+            filePath: binPath,
+            displayPath: binPath,
+            version: directProbe.version
+          }
+          return cachedRunner
+        }
+      }
+    }
+
+    // 3. System-installed yt-dlp (e.g. Docker `/usr/local/bin/yt-dlp`), ONLY if recent enough
+    if (process.platform !== 'win32') {
+      for (const sysCand of ['/usr/local/bin/yt-dlp', '/usr/bin/yt-dlp']) {
+        if (fs.existsSync(sysCand)) {
+          const probe = py3
+            ? await probeRunnerVersion(py3, [sysCand], 15000)
+            : await probeRunnerVersion(sysCand, [], 25000)
+          if (probe.ok && isVersionRecentEnough(probe.version)) {
+            cachedRunner = py3
+              ? { cmd: py3, prefixArgs: [sysCand], filePath: sysCand, displayPath: `${py3} ${sysCand}`, version: probe.version }
+              : { cmd: sysCand, prefixArgs: [], filePath: sysCand, displayPath: sysCand, version: probe.version }
+            return cachedRunner
+          }
+        }
+      }
+    }
+
+    // 4. Auto-bootstrap latest release from GitHub
+    const targetDir = resolveWritableBinDir()
+
+    // 4A. On Linux/macOS with python3: download lightweight 3 MB `yt-dlp` zipapp (fast, 0.1-CPU friendly, noexec-safe)
+    if (py3) {
+      const zipTarget = path.join(targetDir, 'yt-dlp-zipapp')
+      try {
+        await downloadGitHubAsset('yt-dlp', zipTarget, 1_500_000)
+        const probe = await probeRunnerVersion(py3, [zipTarget], 25000)
+        if (probe.ok) {
+          cachedRunner = {
+            cmd: py3,
+            prefixArgs: [zipTarget],
+            filePath: zipTarget,
+            displayPath: `${py3} ${zipTarget}`,
+            version: probe.version
+          }
+          return cachedRunner
+        }
+        try { fs.unlinkSync(zipTarget) } catch {}
+      } catch {
+        try { if (fs.existsSync(zipTarget)) fs.unlinkSync(zipTarget) } catch {}
+      }
+    }
+
+    // 4B. Standalone OS binary (`yt-dlp.exe` on Windows, `yt-dlp_linux` fallback if python3 unavailable)
     const assetName = getStandaloneYtDlpAssetName()
-    const downloadUrl = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${assetName}`
-    const targetPath = getManagedYtDlpPath()
-    const tempPath = `${targetPath}.${Date.now()}.tmp`
+    const exeTarget = path.join(targetDir, process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp-standalone')
+    await downloadGitHubAsset(assetName, exeTarget, 2_000_000)
 
-    const res = await fetch(downloadUrl, {
-      method: 'GET',
-      headers: { 'User-Agent': BROWSER_UA },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(60000)
-    })
-
-    if (!res.ok || !res.body) {
-      throw new Error(`Failed to auto-bootstrap yt-dlp (${assetName}): HTTP ${res.status}`)
+    const probe = await probeRunnerVersion(exeTarget, [], 35000)
+    if (!probe.ok) {
+      try { fs.unlinkSync(exeTarget) } catch {}
+      throw new Error(`Bootstrapped ${assetName} at ${exeTarget} failed verification: ${probe.error || 'unknown error'}`)
     }
 
-    const outStream = fs.createWriteStream(tempPath, { mode: 0o755 })
-    await pipeline(Readable.fromWeb(res.body), outStream)
-
-    const stats = fs.statSync(tempPath)
-    if (stats.size < 1_000_000) {
-      try { fs.unlinkSync(tempPath) } catch {}
-      throw new Error(`Downloaded yt-dlp binary (${assetName}) was unexpectedly small (${stats.size} bytes)`)
+    cachedRunner = {
+      cmd: exeTarget,
+      prefixArgs: [],
+      filePath: exeTarget,
+      displayPath: exeTarget,
+      version: probe.version
     }
-
-    if (process.platform !== 'win32') {
-      fs.chmodSync(tempPath, 0o755)
-    }
-    fs.renameSync(tempPath, targetPath)
-    if (process.platform !== 'win32') {
-      try { fs.chmodSync(targetPath, 0o755) } catch {}
-    }
-
-    const ver = await probeBinaryVersion(targetPath)
-    if (!ver) {
-      throw new Error(`Bootstrapped yt-dlp binary at ${targetPath} failed --version check`)
-    }
-
-    cachedYtDlpBinary = targetPath
-    cachedYtDlpVersion = ver
-    return targetPath
+    return cachedRunner
   })()
 
   try {
@@ -277,11 +429,19 @@ const ensureYtDlpBinary = async () => {
   }
 }
 
+const ensureYtDlpBinary = async () => {
+  const runner = await ensureYtDlpRunner()
+  return runner.displayPath
+}
+
+const resolveYtDlpBinary = () => (cachedRunner ? cachedRunner.displayPath : 'yt-dlp')
+
 const getMediaToolsStatus = () => {
   const ffmpegBin = resolveFfmpegBinary()
   return {
-    ytDlpReady: Boolean(cachedYtDlpBinary),
-    ytDlpVersion: cachedYtDlpVersion || null,
+    ytDlpReady: Boolean(cachedRunner),
+    ytDlpVersion: cachedRunner?.version || null,
+    ytDlpRunner: cachedRunner?.displayPath || null,
     ffmpegReady: Boolean(ffmpegBin)
   }
 }
@@ -313,9 +473,6 @@ const sanitizeBaseName = (title = 'clip') =>
     .replace(/^-+|-+$/g, '')
     .slice(0, 48) || 'clip'
 
-/**
- * Checks if a candidate URL looks like an actual binary media asset rather than a social HTML post page.
- */
 const isDirectBinaryCandidateUrl = (candidateUrl = '', sourcePostUrl = '') => {
   const cleanCand = String(candidateUrl || '').trim()
   if (!cleanCand || !isSafeDirectCdnUrl(cleanCand)) return false
@@ -329,7 +486,6 @@ const isDirectBinaryCandidateUrl = (candidateUrl = '', sourcePostUrl = '') => {
     const host = parsed.hostname.toLowerCase()
     const pathname = parsed.pathname.toLowerCase()
 
-    // Main social web domains without explicit binary extension are HTML pages
     if (matchesDomainList(host, ['youtube.com', 'youtu.be'])) return false
     if (
       matchesDomainList(host, ['instagram.com', 'instagr.am', 'x.com', 'twitter.com', 'tiktok.com', 'facebook.com', 'fb.watch', 'fb.com']) &&
@@ -344,9 +500,6 @@ const isDirectBinaryCandidateUrl = (candidateUrl = '', sourcePostUrl = '') => {
   }
 }
 
-/**
- * Inspects magic bytes to ensure downloaded video is an actual MP4/MOV/WebM container (not an HTML error page).
- */
 const hasValidVideoMagicBytes = (filePath) => {
   try {
     const fd = fs.openSync(filePath, 'r')
@@ -355,11 +508,8 @@ const hasValidVideoMagicBytes = (filePath) => {
     fs.closeSync(fd)
     if (bytesRead < 12) return false
 
-    // ISO BMFF / MP4 / MOV ('ftyp' at offset 4)
     if (buf.slice(4, 8).toString('ascii') === 'ftyp') return true
-    // WebM / Matroska EBML header (1A 45 DF A3)
     if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return true
-    // MPEG-TS sync byte (0x47)
     if (buf[0] === 0x47 && buf[188 % 32] !== undefined) {
       const asText = buf.toString('utf8').toLowerCase()
       if (asText.includes('<!doctype') || asText.includes('<html')) return false
@@ -372,9 +522,6 @@ const hasValidVideoMagicBytes = (filePath) => {
   }
 }
 
-/**
- * Tier 1: Direct HTTPS stream download from a scraped CDN MP4 URL.
- */
 const tryDirectVideoDownload = async ({ directUrl, platform, baseName }) => {
   const tempPath = path.join(CLIPS_DIR, `${baseName}.part`)
   const finalPath = path.join(CLIPS_DIR, `${baseName}.mp4`)
@@ -444,9 +591,6 @@ const tryDirectVideoDownload = async ({ directUrl, platform, baseName }) => {
   }
 }
 
-/**
- * Downloads and normalizes an image asset (.jpg) using sharp.
- */
 const downloadImageAsset = async ({ imageUrl, fallbackUrl = '', platform = '', title = 'image' }) => {
   const candidates = [imageUrl, fallbackUrl].map(u => String(u || '').trim()).filter(isSafePublicImageUrl)
   if (!candidates.length) {
@@ -535,10 +679,10 @@ const formatDownloadError = (err, platform = '') => {
     return 'This post does not contain a video clip (it appears to be a text or static image post).'
   }
   if (lower.includes('sign in to confirm') || lower.includes('confirm you’re not a bot') || lower.includes("confirm you're not a bot")) {
-    return 'YouTube bot check blocked this server IP. Add YTDLP_COOKIES_FILE (or YTDLP_COOKIES_BASE64) or YTDLP_PROXY in backend/.env.'
+    return 'YouTube bot-check blocked this cloud datacenter IP. Add YTDLP_COOKIES_BASE64 (or YTDLP_PROXY) in Render Environment Variables to download restricted YouTube videos on cloud IPs.'
   }
   if (lower.includes('login required') || lower.includes('rate-limit reached') || lower.includes('requested content is not available')) {
-    return `${platform ? platform.toUpperCase() : 'Platform'} requires authentication for this URL. Configure APIFY_API_TOKEN or YTDLP_COOKIES_FILE in backend/.env.`
+    return `${platform ? platform.toUpperCase() : 'Platform'} requires authentication for this URL. Configure APIFY_API_TOKEN or YTDLP_COOKIES_BASE64 in backend/.env.`
   }
   if (lower.includes('private video') || lower.includes('this account is private')) {
     return 'This post/video is private and cannot be downloaded.'
@@ -547,7 +691,6 @@ const formatDownloadError = (err, platform = '') => {
     return 'Source media is unavailable or has been deleted (404).'
   }
 
-  // Strip noisy WARNING lines and return concise ERROR line if present
   const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
   const errLine = lines.find(l => /^error:/i.test(l))
   return (errLine || lines[lines.length - 1] || 'Download failed').slice(0, 300)
@@ -556,13 +699,14 @@ const formatDownloadError = (err, platform = '') => {
 let jsRuntimesFlagSupported = true
 
 /**
- * Tier 2: Hardened yt-dlp execution with automatic flag fallback and H.264/AAC MP4 preference.
+ * Tier 2: Hardened yt-dlp execution with native YouTube client selection,
+ * multi-client datacenter retry, and H.264/AAC MP4 preference.
  */
 const runYtDlpDownload = async ({ url, baseName, platform }) => {
   const outputTemplate = path.join(CLIPS_DIR, `${baseName}.%(ext)s`)
   const expectedMp4 = path.join(CLIPS_DIR, `${baseName}.mp4`)
 
-  const buildArgs = (includeJsRuntime) => {
+  const buildArgs = ({ includeJsRuntime = true, youtubeFallbackClients = false } = {}) => {
     const args = [
       url,
       '--no-playlist',
@@ -570,11 +714,21 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
       '--socket-timeout', '25',
       '--retries', '2',
       '--fragment-retries', '2',
-      '--user-agent', BROWSER_UA,
       '-f', 'bv*[height<=1080][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*+ba/b',
       '--merge-output-format', 'mp4',
       '-o', outputTemplate
     ]
+
+    // IMPORTANT: Never force a Desktop Windows User-Agent on YouTube — it breaks yt-dlp's mobile/TV Innertube clients!
+    if (platform !== 'youtube') {
+      args.push('--user-agent', BROWSER_UA)
+      const referer = getPlatformReferer(platform)
+      if (referer) {
+        args.push('--add-header', `Referer:${referer}`)
+      }
+    } else if (youtubeFallbackClients) {
+      args.push('--extractor-args', 'youtube:player_client=tv_simply,mweb,android_vr,web_embedded')
+    }
 
     if (includeJsRuntime) {
       args.push('--js-runtimes', 'node')
@@ -583,11 +737,6 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
     const ffmpegBin = resolveFfmpegBinary()
     if (ffmpegBin) {
       args.push('--ffmpeg-location', ffmpegBin)
-    }
-
-    const referer = getPlatformReferer(platform)
-    if (referer) {
-      args.push('--add-header', `Referer:${referer}`)
     }
 
     if (process.env.YTDLP_PROXY && String(process.env.YTDLP_PROXY).trim()) {
@@ -602,21 +751,26 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
     return args
   }
 
-  const binary = await ensureYtDlpBinary()
+  const runner = await ensureYtDlpRunner()
+  const execOpts = {
+    timeout: 150000,
+    maxBuffer: 10 * 1024 * 1024,
+    env: buildExecEnv()
+  }
+
+  const invoke = (argOpts) =>
+    execFileAsync(runner.cmd, [...runner.prefixArgs, ...buildArgs(argOpts)], execOpts)
 
   try {
-    await execFileAsync(binary, buildArgs(jsRuntimesFlagSupported), {
-      timeout: 150000,
-      maxBuffer: 10 * 1024 * 1024
-    })
+    await invoke({ includeJsRuntime: jsRuntimesFlagSupported, youtubeFallbackClients: false })
   } catch (err) {
     const stderr = String(err?.stderr || err?.message || '')
     if (jsRuntimesFlagSupported && stderr.includes('no such option: --js-runtimes')) {
       jsRuntimesFlagSupported = false
-      await execFileAsync(binary, buildArgs(false), {
-        timeout: 150000,
-        maxBuffer: 10 * 1024 * 1024
-      })
+      await invoke({ includeJsRuntime: false, youtubeFallbackClients: false })
+    } else if (platform === 'youtube' && !isNoVideoInPostError(stderr)) {
+      // Retry YouTube once with alternate TV/mobile/VR Innertube clients (often bypasses SSAP & cloud IP blocks)
+      await invoke({ includeJsRuntime: jsRuntimesFlagSupported, youtubeFallbackClients: true })
     } else {
       throw err
     }
@@ -652,7 +806,6 @@ const tryApifyMediaFallback = async ({ url, platform, baseName, title, allowImag
   if (!['instagram', 'tiktok', 'x', 'facebook'].includes(platform)) return null
 
   try {
-    // For TikTok, clockworks/tiktok-scraper with shouldDownloadVideos: true stores an unblocked MP4 in Apify KV store
     if (platform === 'tiktok') {
       const actorId = getActorId('tiktok')
       const rawPosts = await runActorSync(
@@ -714,9 +867,6 @@ const tryApifyMediaFallback = async ({ url, platform, baseName, title, allowImag
   return null
 }
 
-/**
- * Unified 3-tier asset downloader supporting both videos (.mp4) and images (.jpg).
- */
 const downloadClip = async ({
   url,
   title = 'clip',
@@ -729,7 +879,6 @@ const downloadClip = async ({
   const normalizedType = String(mediaType || '').toLowerCase()
   const platform = detectMediaPlatform(url || directMediaUrl || thumbnailUrl)
 
-  // Handle explicit image / carousel downloads cleanly via sharp instead of yt-dlp
   if (preferImage || normalizedType === 'image' || normalizedType === 'carousel') {
     const primaryImg = isDirectBinaryCandidateUrl(directMediaUrl, url) ? directMediaUrl : thumbnailUrl
     if (primaryImg || thumbnailUrl) {
@@ -756,7 +905,6 @@ const downloadClip = async ({
   }
 
   if (normalizedType === 'article' && !isDirectBinaryCandidateUrl(directMediaUrl, url)) {
-    // Only block if it's not a video platform watch URL (e.g. text-only X/FB post or news article)
     const lowerUrl = String(url || '').toLowerCase()
     const looksLikeExplicitVideoUrl =
       lowerUrl.includes('youtube.com/watch') ||
@@ -804,7 +952,6 @@ const downloadClip = async ({
     ytDlpErr = err
   }
 
-  // If yt-dlp explicitly reported no video in the post and caller allows image fallback (e.g. asset bundle)
   if (isNoVideoInPostError(ytDlpErr?.stderr || ytDlpErr?.message) && allowImageFallback && (directMediaUrl || thumbnailUrl)) {
     try {
       return await downloadImageAsset({
@@ -856,6 +1003,7 @@ module.exports = {
   detectMediaPlatform,
   resolveFfmpegBinary,
   resolveYtDlpBinary,
+  ensureYtDlpRunner,
   ensureYtDlpBinary,
   getMediaToolsStatus,
   downloadClip,
