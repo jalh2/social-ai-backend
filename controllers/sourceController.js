@@ -1,5 +1,7 @@
 const TrackedSource = require('../models/trackedSourceModel')
+const SourceFeedSnapshot = require('../models/sourceFeedSnapshotModel')
 const { upsertDefaultSources } = require('../seeds/seedSources')
+const { invalidateHeadlineCache } = require('../services/headlineFeedService')
 const {
   getSourceFeed,
   crawlSourceFeed,
@@ -295,6 +297,7 @@ const updateSource = async (req, res) => {
   }
 
   await source.save()
+  if (source.nicheId) invalidateHeadlineCache(source.nicheId)
   return res.json(source)
 }
 
@@ -303,7 +306,9 @@ const deleteSource = async (req, res) => {
   const userId = req.session?.user?.id || null
   const deleted = await TrackedSource.findOneAndDelete({ _id: id, userId })
   if (!deleted) return res.status(404).json({ message: 'Source not found' })
-  return res.json({ deleted: true, id })
+  await SourceFeedSnapshot.deleteMany({ sourceId: deleted._id }).catch(() => {})
+  if (deleted.nicheId) invalidateHeadlineCache(deleted.nicheId)
+  return res.json({ deleted: true, id, nicheId: deleted.nicheId || null })
 }
 
 const bulkToggleSources = async (req, res) => {
@@ -321,6 +326,7 @@ const bulkToggleSources = async (req, res) => {
     filter.category = category
   }
   const result = await TrackedSource.updateMany(filter, { $set: { isActive } })
+  invalidateHeadlineCache(resolvedNicheId)
   return res.json({ modifiedCount: result.modifiedCount })
 }
 

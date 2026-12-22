@@ -5,6 +5,7 @@ const cachedTrendingItemSchema = new mongoose.Schema({
   title: { type: String, default: '' },
   suggestedTopic: { type: String, default: '' },
   snippet: { type: String, default: '' },
+  sourceId: { type: String, default: '' },
   sourceName: { type: String, default: '' },
   authorHandle: { type: String, default: '' },
   category: { type: String, default: 'culture' },

@@ -112,6 +112,7 @@ const fetchDirectRss = async (source) => {
       title,
       suggestedTopic: cleanSuggestedTopic(title),
       snippet: stripHtml(item.contentSnippet || item.content || '').slice(0, 220),
+      sourceId: source._id ? String(source._id) : '',
       sourceName: source.name,
       authorHandle: '',
       category: source.category,
@@ -222,6 +223,7 @@ const fetchScopedGoogleHeadlines = async (domainSources, niche, timeWindowHours)
           title: cleanSuggestedTopic(rawTitle),
           suggestedTopic: cleanSuggestedTopic(rawTitle),
           snippet: stripHtml(item.contentSnippet || '').slice(0, 220),
+          sourceId: matched && matched._id ? String(matched._id) : '',
           sourceName: matched ? matched.name : (sourceLabel || trailingOutlet || niche?.name || 'News'),
           authorHandle: '',
           category: matched ? matched.category : 'publications',
@@ -241,18 +243,23 @@ const fetchScopedGoogleHeadlines = async (domainSources, niche, timeWindowHours)
   return settled.filter(r => r.status === 'fulfilled').flatMap(r => r.value)
 }
 
-const mapSocialItemToHeadline = (item, sourceCategoryMap) => {
+const mapSocialItemToHeadline = (item, sourceLookup, explicitSourceId = '') => {
   const title = stripHtml(item.title || item.text || '').slice(0, 150)
   const fullText = stripHtml(item.text || '').slice(0, 220)
   const snippet = fullText && fullText !== title ? fullText : ''
   const metrics = item.metrics || {}
-  const category = sourceCategoryMap.get(String(item.sourceName || '').toLowerCase()) || 'culture'
+  const nameKey = String(item.sourceName || '').toLowerCase().trim()
+  const handleKey = String(item.authorHandle || '').replace(/^@+/, '').toLowerCase().trim()
+  const matched = sourceLookup.byName.get(nameKey) || sourceLookup.byHandle.get(handleKey) || null
+  const category = matched?.category || 'culture'
+  const sourceId = explicitSourceId || (matched?._id ? String(matched._id) : '')
 
   return {
     id: makeId(item.uid || item.url || title),
     title,
     suggestedTopic: cleanSocialSuggestedTopic(title, item.text || ''),
     snippet,
+    sourceId,
     sourceName: item.sourceName || item.authorHandle || String(item.platform || 'Social').toUpperCase(),
     authorHandle: item.authorHandle || '',
     category,
@@ -272,7 +279,7 @@ const mapSocialItemToHeadline = (item, sourceCategoryMap) => {
   }
 }
 
-const fetchSnapshotSocialFallback = async (nicheId, sourceCategoryMap) => {
+const fetchSnapshotSocialFallback = async (nicheId, sourceLookup) => {
   if (!nicheId || !SourceFeedSnapshot?.db || SourceFeedSnapshot.db.readyState !== 1) return []
   try {
     const snapshots = await SourceFeedSnapshot.find({ nicheId })
@@ -281,9 +288,10 @@ const fetchSnapshotSocialFallback = async (nicheId, sourceCategoryMap) => {
       .lean()
     const collected = []
     for (const snap of snapshots) {
+      const snapSourceId = snap.sourceId ? String(snap.sourceId) : ''
       for (const post of (snap.items || []).slice(0, 6)) {
         if (!post.url || !(post.title || post.text)) continue
-        collected.push(mapSocialItemToHeadline(post, sourceCategoryMap))
+        collected.push(mapSocialItemToHeadline(post, sourceLookup, snapSourceId))
       }
     }
     return collected
@@ -355,6 +363,20 @@ const getNewsPool = async ({ niche, activeSources, timeWindowHours, forceRefresh
   return { ...payload, fromCache: false }
 }
 
+const buildSourceLookup = (activeSources = []) => {
+  const byName = new Map()
+  const byHandle = new Map()
+  for (const s of activeSources) {
+    if (s.name) byName.set(String(s.name).toLowerCase().trim(), s)
+    const h = s.handles || {}
+    for (const key of ['youtube', 'x', 'tiktok', 'instagram', 'facebook']) {
+      const clean = String(h[key] || '').replace(/^@+/, '').toLowerCase().trim()
+      if (clean && !byHandle.has(clean)) byHandle.set(clean, s)
+    }
+  }
+  return { byName, byHandle }
+}
+
 const getSocialPool = async ({
   niche,
   activeSources,
@@ -362,10 +384,7 @@ const getSocialPool = async ({
   forceRefresh,
   includeSocial = 'live'
 }) => {
-  const sourceCategoryMap = new Map()
-  activeSources.forEach(s => {
-    if (s.name) sourceCategoryMap.set(String(s.name).toLowerCase(), s.category || 'culture')
-  })
+  const sourceLookup = buildSourceLookup(activeSources)
 
   if (includeSocial === 'none') {
     return {
@@ -438,7 +457,7 @@ const getSocialPool = async ({
     }
   }
 
-  const snapshotFallback = await fetchSnapshotSocialFallback(niche._id, sourceCategoryMap)
+  const snapshotFallback = await fetchSnapshotSocialFallback(niche._id, sourceLookup)
 
   if (includeSocial === 'cached' || !isApifyConfigured()) {
     return {
@@ -512,7 +531,7 @@ const getSocialPool = async ({
   const liveItems = results
     .flatMap(r => r.items)
     .filter(item => item && item.url && (item.title || item.text))
-    .map(item => mapSocialItemToHeadline(item, sourceCategoryMap))
+    .map(item => mapSocialItemToHeadline(item, sourceLookup))
 
   const mergedItems = [...liveItems, ...snapshotFallback]
   const platforms = results.map(r => r.status)
