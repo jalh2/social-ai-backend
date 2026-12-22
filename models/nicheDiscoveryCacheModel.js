@@ -24,6 +24,15 @@ const cachedSourceSchema = new mongoose.Schema({
     youtube: { type: String, enum: ['verified', 'unverified', 'invalid'], default: 'unverified' },
     lastVerifiedAt: { type: Date, default: null }
   },
+  handleProvenance: {
+    x: { type: String, default: '' },
+    instagram: { type: String, default: '' },
+    tiktok: { type: String, default: '' },
+    facebook: { type: String, default: '' },
+    youtube: { type: String, default: '' },
+    domain: { type: String, default: '' }
+  },
+  wikidataId: { type: String, default: '' },
   weight: { type: Number, default: 1.1 },
   isCrossNiche: { type: Boolean, default: false }
 }, { _id: false })
@@ -36,7 +45,7 @@ const nicheDiscoveryCacheSchema = new mongoose.Schema({
   producerPersona: { type: String, default: '' },
   suggestedIdentityTags: { type: [String], default: [] },
   sources: { type: [cachedSourceSchema], default: [] },
-  verifiedVersion: { type: Number, default: 2 },
+  verifiedVersion: { type: Number, default: 3 },
   provider: { type: String, default: '' },
   model: { type: String, default: '' },
   hitCount: { type: Number, default: 0 },

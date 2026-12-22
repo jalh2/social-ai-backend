@@ -9,12 +9,48 @@ const {
 } = require('../services/sourceFeedService')
 const {
   cleanDomain,
-  cleanPlatformHandle,
   validateHandleSyntax,
   verifyOrResolveYouTubeHandle,
   verifyAndResolveHandles,
   mapWithConcurrency
 } = require('../utils/handleValidator')
+const { upsertVerifiedAccount } = require('../services/verifiedAccountService')
+
+const PROVENANCE_LABELS = {
+  wikidata: 'Wikipedia/Wikidata',
+  website: 'Official Website',
+  youtube_links: 'YouTube Channel Links',
+  link_in_bio: 'Link-in-Bio',
+  apify_search: 'Apify Profile Search',
+  apify_crawl: 'Apify Feed Crawl',
+  live_probe: 'Live Platform Check',
+  registry: 'Verified Registry',
+  manual: 'Manual'
+}
+
+const formatResolutionSummary = ({ handles = {}, handleStatus = {}, handleProvenance = {}, wikidataId = '' }) => {
+  const verifiedPlats = ['x', 'instagram', 'tiktok', 'youtube', 'facebook'].filter(
+    p => handleStatus[p] === 'verified' && Boolean(handles[p])
+  )
+  if (verifiedPlats.length === 0 && !handles.domain) {
+    return 'No verified social handles were found automatically. You can paste a website domain, YouTube channel, or @handle manually.'
+  }
+
+  const provSet = new Set()
+  for (const p of [...verifiedPlats, 'domain']) {
+    const prov = handleProvenance[p]
+    if (prov && PROVENANCE_LABELS[prov]) {
+      provSet.add(
+        prov === 'wikidata' && wikidataId
+          ? `Wikipedia/Wikidata (${wikidataId})`
+          : PROVENANCE_LABELS[prov]
+      )
+    }
+  }
+
+  const viaText = provSet.size > 0 ? ` via ${[...provSet].join(', ')}` : ''
+  return `Found ${verifiedPlats.length} verified social handle${verifiedPlats.length === 1 ? '' : 's'}${handles.domain ? ` + ${handles.domain}` : ''}${viaText}.`
+}
 
 const resolveNicheId = (rawNicheId) => {
   if (rawNicheId && String(rawNicheId).trim()) {
@@ -52,6 +88,8 @@ const ensureUserSourceCopy = async (userId, nicheId) => {
           category: tpl.category,
           handles: tpl.handles || {},
           handleStatus: tpl.handleStatus || undefined,
+          handleProvenance: tpl.handleProvenance || undefined,
+          wikidataId: tpl.wikidataId || '',
           baselineMetrics: tpl.baselineMetrics || {},
           weight: tpl.weight ?? 1,
           isCrossNiche: Boolean(tpl.isCrossNiche),
@@ -202,8 +240,69 @@ const sanitizeSubmittedHandles = async (rawHandles = {}, sourceName = '') => {
   return { cleaned, errors, ytVerified }
 }
 
+/**
+ * 1-Click Auto-Find Handles endpoint (POST /api/sources/resolve-handles).
+ * Resolves verified handles for any person, podcast, brand, or publication name/domain
+ * via VerifiedAccount Registry -> Wikipedia/Wikidata -> Official Website JSON-LD ->
+ * YouTube Channel External Links -> Live Probes -> Apify Anti-Parody Search.
+ */
+const resolveSourceHandles = async (req, res) => {
+  const {
+    name = '',
+    category = 'custom',
+    handles = {},
+    aliases = [],
+    useApifySearch = true
+  } = req.body || {}
+
+  const cleanName = String(name || '').trim()
+  const cleanDom = cleanDomain(handles?.domain)
+  const cleanYt = String(handles?.youtube || '').trim()
+
+  if (!cleanName && !cleanDom && !cleanYt) {
+    return res.status(400).json({
+      message: 'Enter a Display Name, Website Domain, or YouTube Channel first to auto-find handles.'
+    })
+  }
+
+  const resolved = await verifyAndResolveHandles(handles || {}, {
+    sourceName: cleanName,
+    aliases: Array.isArray(aliases) ? aliases : [],
+    category,
+    verifyNetwork: true,
+    preferWebsiteLinks: true,
+    useRegistry: true,
+    useWikidata: true,
+    useYouTubeLinks: true,
+    useApifySearch: Boolean(useApifySearch),
+    strictDropUnverified: true,
+    persistToRegistry: true,
+    isCustom: category === 'custom'
+  })
+
+  return res.json({
+    name: cleanName,
+    handles: resolved.handles,
+    handleStatus: resolved.handleStatus,
+    handleProvenance: resolved.handleProvenance,
+    wikidataId: resolved.wikidataId || '',
+    wikipediaUrl: resolved.wikipediaUrl || '',
+    summary: formatResolutionSummary(resolved)
+  })
+}
+
 const createSource = async (req, res) => {
-  const { name, category = 'custom', handles = {}, weight = 1.1, nicheId, isCrossNiche = false } = req.body
+  const {
+    name,
+    category = 'custom',
+    handles = {},
+    handleStatus: submittedStatus = {},
+    handleProvenance: submittedProv = {},
+    wikidataId = '',
+    weight = 1.1,
+    nicheId,
+    isCrossNiche = false
+  } = req.body
   const resolvedNicheId = resolveNicheId(nicheId)
   if (!resolvedNicheId) {
     return res.status(400).json({ message: 'Create and select a niche before adding sources.' })
@@ -229,6 +328,27 @@ const createSource = async (req, res) => {
     slug = `${slug}-${Date.now().toString().slice(-4)}`
   }
 
+  const nextStatus = {
+    x: submittedStatus?.x === 'verified' && cleanedHandles.x ? 'verified' : 'unverified',
+    instagram: submittedStatus?.instagram === 'verified' && cleanedHandles.instagram ? 'verified' : 'unverified',
+    tiktok: submittedStatus?.tiktok === 'verified' && cleanedHandles.tiktok ? 'verified' : 'unverified',
+    facebook: submittedStatus?.facebook === 'verified' && cleanedHandles.facebook ? 'verified' : 'unverified',
+    youtube: (ytVerified || submittedStatus?.youtube === 'verified') && cleanedHandles.youtube ? 'verified' : 'unverified',
+    lastVerifiedAt: null
+  }
+  if (['x', 'instagram', 'tiktok', 'facebook', 'youtube'].some(p => nextStatus[p] === 'verified')) {
+    nextStatus.lastVerifiedAt = new Date()
+  }
+
+  const nextProv = {
+    x: cleanedHandles.x ? (submittedProv?.x || 'manual') : '',
+    instagram: cleanedHandles.instagram ? (submittedProv?.instagram || 'manual') : '',
+    tiktok: cleanedHandles.tiktok ? (submittedProv?.tiktok || 'manual') : '',
+    facebook: cleanedHandles.facebook ? (submittedProv?.facebook || 'manual') : '',
+    youtube: cleanedHandles.youtube ? (submittedProv?.youtube || (ytVerified ? 'live_probe' : 'manual')) : '',
+    domain: cleanedHandles.domain ? (submittedProv?.domain || 'manual') : ''
+  }
+
   const created = await TrackedSource.create({
     userId,
     nicheId: resolvedNicheId,
@@ -236,19 +356,22 @@ const createSource = async (req, res) => {
     slug,
     category,
     handles: cleanedHandles,
-    handleStatus: {
-      x: 'unverified',
-      instagram: 'unverified',
-      tiktok: 'unverified',
-      facebook: 'unverified',
-      youtube: ytVerified ? 'verified' : 'unverified',
-      lastVerifiedAt: ytVerified ? new Date() : null
-    },
+    handleStatus: nextStatus,
+    handleProvenance: nextProv,
+    wikidataId: String(wikidataId || '').trim(),
     weight: Number(weight) || 1.1,
     isCrossNiche: Boolean(isCrossNiche) || category === 'cross_niche',
     isCustom: true,
     isActive: true
   })
+
+  // Enrich VerifiedAccount registry with user-provided / auto-found custom handles
+  upsertVerifiedAccount({
+    name: displayName,
+    wikidataId: created.wikidataId,
+    handles: cleanedHandles,
+    handleProvenance: nextProv
+  }).catch(() => {})
 
   return res.status(201).json(created)
 }
@@ -285,15 +408,44 @@ const updateSource = async (req, res) => {
     const nextStatus = source.handleStatus?.toObject
       ? source.handleStatus.toObject()
       : { ...(source.handleStatus || {}) }
+    const nextProv = source.handleProvenance?.toObject
+      ? source.handleProvenance.toObject()
+      : { ...(source.handleProvenance || {}) }
+
+    const manualRegistryHandles = {}
+    const manualRegistryProv = {}
 
     for (const plat of ['x', 'instagram', 'tiktok', 'facebook', 'youtube']) {
       if (cleaned[plat] !== (prevHandles[plat] || '')) {
         nextStatus[plat] = plat === 'youtube' && ytVerified ? 'verified' : 'unverified'
+        nextProv[plat] = cleaned[plat] ? 'manual' : ''
+        if (cleaned[plat]) {
+          manualRegistryHandles[plat] = cleaned[plat]
+          manualRegistryProv[plat] = 'manual'
+        }
+      }
+    }
+    if (cleaned.domain !== (prevHandles.domain || '')) {
+      nextProv.domain = cleaned.domain ? 'manual' : ''
+      if (cleaned.domain) {
+        manualRegistryHandles.domain = cleaned.domain
+        manualRegistryProv.domain = 'manual'
       }
     }
 
     source.handles = cleaned
     source.handleStatus = nextStatus
+    source.handleProvenance = nextProv
+
+    if (Object.keys(manualRegistryHandles).length > 0) {
+      upsertVerifiedAccount({
+        name: source.name,
+        wikidataId: source.wikidataId || '',
+        handles: manualRegistryHandles,
+        handleProvenance: manualRegistryProv,
+        allowOverwrite: true
+      }).catch(() => {})
+    }
   }
 
   await source.save()
@@ -374,24 +526,37 @@ const verifySingleSource = async (req, res) => {
   const source = await TrackedSource.findOne({ _id: req.params.id, userId })
   if (!source) return res.status(404).json({ message: 'Source not found' })
 
-  const { autoRemoveInvalid = false } = req.body || {}
-  const { handles, handleStatus } = await verifyAndResolveHandles(source.handles || {}, {
+  const { autoRemoveInvalid = false, useApifySearch = true } = req.body || {}
+  const resolved = await verifyAndResolveHandles(source.handles || {}, {
     sourceName: source.name,
+    category: source.category,
     verifyNetwork: true,
-    preferWebsiteLinks: true
+    preferWebsiteLinks: true,
+    useRegistry: true,
+    useWikidata: true,
+    useYouTubeLinks: true,
+    useApifySearch: Boolean(useApifySearch),
+    strictDropUnverified: false,
+    persistToRegistry: true,
+    isCustom: Boolean(source.isCustom)
   })
+
+  const { handles, handleStatus, handleProvenance, wikidataId } = resolved
 
   if (autoRemoveInvalid) {
     for (const plat of ['x', 'instagram', 'tiktok', 'facebook', 'youtube']) {
       if (handleStatus[plat] === 'invalid') {
         handles[plat] = ''
         handleStatus[plat] = 'unverified'
+        handleProvenance[plat] = ''
       }
     }
   }
 
   source.handles = handles
   source.handleStatus = handleStatus
+  source.handleProvenance = handleProvenance
+  if (wikidataId) source.wikidataId = wikidataId
   await source.save()
 
   return res.json(source)
@@ -407,20 +572,32 @@ const verifyBatchSources = async (req, res) => {
   const { autoRemoveInvalid = false } = req.body || {}
   const sources = await TrackedSource.find({ userId, nicheId: resolvedNicheId })
   if (!sources.length) {
-    return res.json({ checked: 0, verifiedCount: 0, invalidCount: 0, updatedHandles: 0 })
+    return res.json({ checked: 0, verifiedCount: 0, invalidCount: 0, updatedHandles: 0, wikidataEnriched: 0 })
   }
 
   let verifiedCount = 0
   let invalidCount = 0
   let updatedHandles = 0
+  let wikidataEnriched = 0
 
   await mapWithConcurrency(sources, 8, async (src) => {
     const beforeJson = JSON.stringify(src.handles?.toObject ? src.handles.toObject() : src.handles)
-    const { handles, handleStatus } = await verifyAndResolveHandles(src.handles || {}, {
+    const resolved = await verifyAndResolveHandles(src.handles || {}, {
       sourceName: src.name,
+      category: src.category,
       verifyNetwork: true,
-      preferWebsiteLinks: true
+      preferWebsiteLinks: true,
+      useRegistry: true,
+      useWikidata: true,
+      useYouTubeLinks: true,
+      useApifySearch: false, // $0 free batch verification across all sources
+      strictDropUnverified: Boolean(autoRemoveInvalid),
+      persistToRegistry: true,
+      isCustom: Boolean(src.isCustom)
     })
+
+    const { handles, handleStatus, handleProvenance, wikidataId } = resolved
+    if (wikidataId) wikidataEnriched += 1
 
     for (const plat of ['x', 'instagram', 'tiktok', 'facebook', 'youtube']) {
       if (handleStatus[plat] === 'verified') verifiedCount += 1
@@ -429,6 +606,7 @@ const verifyBatchSources = async (req, res) => {
         if (autoRemoveInvalid) {
           handles[plat] = ''
           handleStatus[plat] = 'unverified'
+          handleProvenance[plat] = ''
         }
       }
     }
@@ -439,6 +617,8 @@ const verifyBatchSources = async (req, res) => {
 
     src.handles = handles
     src.handleStatus = handleStatus
+    src.handleProvenance = handleProvenance
+    if (wikidataId) src.wikidataId = wikidataId
     await src.save()
   })
 
@@ -446,13 +626,15 @@ const verifyBatchSources = async (req, res) => {
     checked: sources.length,
     verifiedCount,
     invalidCount,
-    updatedHandles
+    updatedHandles,
+    wikidataEnriched
   })
 }
 
 module.exports = {
   listSources,
   seedSources,
+  resolveSourceHandles,
   createSource,
   updateSource,
   deleteSource,

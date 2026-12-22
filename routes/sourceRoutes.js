@@ -3,6 +3,7 @@ const router = express.Router()
 const {
   listSources,
   seedSources,
+  resolveSourceHandles,
   createSource,
   updateSource,
   deleteSource,
@@ -17,6 +18,7 @@ const { requireAuth } = require('../middleware/auth')
 
 router.get('/', requireAuth, listSources)
 router.post('/seed', requireAuth, seedSources)
+router.post('/resolve-handles', requireAuth, resolveSourceHandles)
 router.post('/verify-batch', requireAuth, verifyBatchSources)
 router.patch('/bulk-toggle', requireAuth, bulkToggleSources)
 router.post('/', requireAuth, createSource)
