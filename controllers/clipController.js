@@ -4,6 +4,11 @@ const DownloadedClip = require('../models/downloadedClipModel')
 const StoryProject = require('../models/storyProjectModel')
 const { normalizeMediaSourceUrl } = require('../utils/handleValidator')
 const {
+  DEFAULT_REACTION_CLIP_SEC,
+  MAX_REACTION_CLIP_SEC,
+  normalizeClipSection
+} = require('../utils/clipSection')
+const {
   CLIPS_DIR,
   isAllowedMediaUrl,
   isSafePublicImageUrl,
@@ -61,9 +66,12 @@ const executeClipDownload = async ({
   mediaType = '',
   preferImage = false,
   allowImageFallback = false,
-  title = ''
+  title = '',
+  clipStartSec = null,
+  clipEndSec = null,
+  sectionKey = 'full'
 }) => {
-  const dedupKey = `${normalizedUrl || cleanUrl}::${preferImage ? 'image' : 'media'}`
+  const dedupKey = `${normalizedUrl || cleanUrl}::${preferImage ? 'image' : 'media'}::${sectionKey}`
   if (inFlightDownloads.has(dedupKey)) {
     return inFlightDownloads.get(dedupKey)
   }
@@ -77,6 +85,9 @@ const executeClipDownload = async ({
       if (thumbnailUrl) clip.thumbnailUrl = thumbnailUrl
       if (mediaType) clip.mediaType = mediaType
       clip.normalizedUrl = normalizedUrl
+      clip.clipStartSec = clipStartSec
+      clip.clipEndSec = clipEndSec
+      clip.sectionKey = sectionKey
       await clip.save()
     } else {
       clip = await DownloadedClip.create({
@@ -91,6 +102,9 @@ const executeClipDownload = async ({
         platform: detectMediaPlatform(cleanUrl || directMediaUrl),
         assetKind: preferImage || mediaType === 'image' || mediaType === 'carousel' ? 'image' : 'video',
         title: String(title || cleanUrl).trim().slice(0, 180),
+        clipStartSec,
+        clipEndSec,
+        sectionKey,
         status: 'downloading'
       })
     }
@@ -103,13 +117,18 @@ const executeClipDownload = async ({
         thumbnailUrl,
         mediaType,
         preferImage,
-        allowImageFallback
+        allowImageFallback,
+        clipStartSec,
+        clipEndSec
       })
       clip.fileName = result.fileName
       clip.localUrl = result.localUrl
       clip.fileSizeBytes = result.fileSizeBytes
       clip.assetKind = result.assetKind || 'video'
       clip.mimeType = result.mimeType || 'video/mp4'
+      if (typeof result.clipStartSec === 'number') clip.clipStartSec = result.clipStartSec
+      if (typeof result.clipEndSec === 'number') clip.clipEndSec = result.clipEndSec
+      if (result.sectionKey) clip.sectionKey = result.sectionKey
       clip.status = 'ready'
       clip.error = ''
       await clip.save()
@@ -140,7 +159,9 @@ const requestDownload = async (req, res) => {
     thumbnailUrl: rawThumbnailUrl = '',
     mediaType: rawMediaType = '',
     preferImage = false,
-    allowImageFallback = false
+    allowImageFallback = false,
+    clipStartSec: rawStartSec = null,
+    clipEndSec: rawEndSec = null
   } = req.body || {}
 
   if (!sourceUrl || !String(sourceUrl).trim()) {
@@ -158,15 +179,30 @@ const requestDownload = async (req, res) => {
     })
   }
 
+  const resolvedSection = isImageRequest
+    ? { clipStartSec: null, clipEndSec: null, sectionKey: 'image' }
+    : normalizeClipSection({
+        startSec: rawStartSec,
+        endSec: rawEndSec,
+        defaultDurationSec: DEFAULT_REACTION_CLIP_SEC,
+        maxDurationSec: MAX_REACTION_CLIP_SEC,
+        enforceDefault: true
+      })
+
   const urlMatchClause = [
     ...(normalizedUrl ? [{ normalizedUrl }] : []),
     { sourceUrl: cleanUrl }
   ]
 
-  // Return existing ready clip ONLY if it matches the requested assetKind (video vs image) AND file exists on disk
+  const sectionFilter = isImageRequest
+    ? {}
+    : { sectionKey: resolvedSection.sectionKey }
+
+  // Return existing ready clip ONLY if it matches the requested assetKind + sectionKey AND file exists on disk
   const existingReady = await DownloadedClip.findOne({
     $or: urlMatchClause,
     assetKind: targetAssetKind,
+    ...sectionFilter,
     status: 'ready'
   }).sort({ updatedAt: -1 })
 
@@ -174,10 +210,11 @@ const requestDownload = async (req, res) => {
     return res.json(existingReady)
   }
 
-  // Reuse an existing failed/stale record of the SAME assetKind so Clips Library stays clean without duplicates
+  // Reuse an existing failed/stale record of the SAME assetKind + sectionKey so Clips Library stays clean without duplicates
   const existingSameKind = existingReady || await DownloadedClip.findOne({
     $or: urlMatchClause,
-    assetKind: targetAssetKind
+    assetKind: targetAssetKind,
+    ...sectionFilter
   }).sort({ updatedAt: -1 })
 
   // Enrich missing directMediaUrl / thumbnailUrl / mediaType from StoryProject if available
@@ -206,7 +243,10 @@ const requestDownload = async (req, res) => {
     mediaType,
     preferImage: isImageRequest,
     allowImageFallback: isImageRequest ? true : Boolean(allowImageFallback),
-    title: title || existingSameKind?.title || cleanUrl
+    title: title || existingSameKind?.title || cleanUrl,
+    clipStartSec: resolvedSection.clipStartSec,
+    clipEndSec: resolvedSection.clipEndSec,
+    sectionKey: resolvedSection.sectionKey
   })
 
   if (!outcome.ok) {
@@ -245,6 +285,16 @@ const retryDownload = async (req, res) => {
     }
   }
 
+  const retrySection = clip.assetKind === 'image'
+    ? { clipStartSec: null, clipEndSec: null, sectionKey: 'image' }
+    : normalizeClipSection({
+        startSec: req.body?.clipStartSec ?? clip.clipStartSec,
+        endSec: req.body?.clipEndSec ?? clip.clipEndSec,
+        defaultDurationSec: DEFAULT_REACTION_CLIP_SEC,
+        maxDurationSec: MAX_REACTION_CLIP_SEC,
+        enforceDefault: true
+      })
+
   const outcome = await executeClipDownload({
     existingDoc: clip,
     storyId: clip.storyId,
@@ -257,7 +307,10 @@ const retryDownload = async (req, res) => {
     mediaType,
     preferImage: clip.assetKind === 'image',
     allowImageFallback: clip.assetKind === 'image',
-    title: clip.title || cleanUrl
+    title: clip.title || cleanUrl,
+    clipStartSec: retrySection.clipStartSec,
+    clipEndSec: retrySection.clipEndSec,
+    sectionKey: retrySection.sectionKey
   })
 
   if (!outcome.ok) {
@@ -315,6 +368,15 @@ const serveClipFile = async (req, res) => {
   // Transparently auto-restore clip on demand if ephemeral container disk was cleared on Render restart
   if ((!safeName || !fs.existsSync(filePath)) && clip.sourceUrl) {
     const cleanUrl = String(clip.sourceUrl).trim()
+    const restoreSection = clip.assetKind === 'image'
+      ? { clipStartSec: null, clipEndSec: null, sectionKey: 'image' }
+      : normalizeClipSection({
+          startSec: clip.clipStartSec,
+          endSec: clip.clipEndSec,
+          defaultDurationSec: DEFAULT_REACTION_CLIP_SEC,
+          maxDurationSec: MAX_REACTION_CLIP_SEC,
+          enforceDefault: true
+        })
     const outcome = await executeClipDownload({
       existingDoc: clip,
       storyId: clip.storyId,
@@ -327,7 +389,10 @@ const serveClipFile = async (req, res) => {
       mediaType: clip.mediaType || '',
       preferImage: clip.assetKind === 'image',
       allowImageFallback: clip.assetKind === 'image',
-      title: clip.title || cleanUrl
+      title: clip.title || cleanUrl,
+      clipStartSec: restoreSection.clipStartSec,
+      clipEndSec: restoreSection.clipEndSec,
+      sectionKey: restoreSection.sectionKey
     })
 
     if (outcome.ok && outcome.clip?.fileName) {
@@ -365,6 +430,16 @@ const uploadClipFile = async (req, res) => {
   const localUrl = `/uploads/clips/${encodeURIComponent(fileName)}`
   const fileSizeBytes = Number(req.file.size || 0)
 
+  const parsedUploadSection = isImage
+    ? { clipStartSec: null, clipEndSec: null, sectionKey: 'image', hasSection: false }
+    : normalizeClipSection({
+        startSec: req.body?.clipStartSec,
+        endSec: req.body?.clipEndSec,
+        defaultDurationSec: DEFAULT_REACTION_CLIP_SEC,
+        maxDurationSec: MAX_REACTION_CLIP_SEC,
+        enforceDefault: false
+      })
+
   // Case A: Attaching a local file to an existing (failed) clip record (`POST /api/clips/:id/upload`)
   if (req.params.id) {
     const existing = await DownloadedClip.findById(req.params.id)
@@ -380,6 +455,11 @@ const uploadClipFile = async (req, res) => {
     existing.fileSizeBytes = fileSizeBytes
     existing.assetKind = isImage ? 'image' : 'video'
     existing.mimeType = mimeType
+    if (parsedUploadSection.hasSection) {
+      existing.clipStartSec = parsedUploadSection.clipStartSec
+      existing.clipEndSec = parsedUploadSection.clipEndSec
+      existing.sectionKey = parsedUploadSection.sectionKey
+    }
     existing.status = 'ready'
     existing.error = ''
     if (req.body?.title && String(req.body.title).trim()) {
@@ -389,19 +469,59 @@ const uploadClipFile = async (req, res) => {
     return res.json(existing)
   }
 
-  // Case B: Uploading a brand-new standalone clip (`POST /api/clips/upload`)
+  // Case B: Uploading a brand-new standalone clip OR syncing a trimmed clip from local-clipper.js (`POST /api/clips/upload`)
   const rawTitle = String(req.body?.title || req.file.originalname || 'Uploaded clip')
     .replace(/\.[a-z0-9]{2,5}$/i, '')
     .trim()
     .slice(0, 180)
   const rawSourceUrl = String(req.body?.sourceUrl || '').trim() || localUrl
+  const normalizedUrl = rawSourceUrl.startsWith('http') ? normalizeMediaSourceUrl(rawSourceUrl) : ''
+  const targetSectionKey = parsedUploadSection.hasSection ? parsedUploadSection.sectionKey : (isImage ? 'image' : 'full')
+
+  // Upsert matching record for the exact same URL + assetKind + sectionKey so Local Companion downloads
+  // cleanly heal failed records and avoid duplicates in Clips Library.
+  if (rawSourceUrl.startsWith('http')) {
+    const existingMatch = await DownloadedClip.findOne({
+      $or: [
+        ...(normalizedUrl ? [{ normalizedUrl }] : []),
+        { sourceUrl: rawSourceUrl }
+      ],
+      assetKind: isImage ? 'image' : 'video',
+      sectionKey: targetSectionKey
+    }).sort({ updatedAt: -1 })
+
+    if (existingMatch) {
+      if (existingMatch.fileName && existingMatch.fileName !== fileName) {
+        deleteLocalClipFile(existingMatch.fileName)
+      }
+      if (req.body?.storyId) existingMatch.storyId = req.body.storyId
+      if (req.body?.sourceUid) existingMatch.sourceUid = String(req.body.sourceUid).trim()
+      if (req.body?.thumbnailUrl) existingMatch.thumbnailUrl = String(req.body.thumbnailUrl).trim()
+      if (req.body?.mediaType) existingMatch.mediaType = String(req.body.mediaType).trim()
+      existingMatch.normalizedUrl = normalizedUrl
+      existingMatch.title = rawTitle || existingMatch.title || 'Uploaded clip'
+      existingMatch.fileName = fileName
+      existingMatch.localUrl = localUrl
+      existingMatch.fileSizeBytes = fileSizeBytes
+      existingMatch.mimeType = mimeType
+      existingMatch.clipStartSec = parsedUploadSection.clipStartSec
+      existingMatch.clipEndSec = parsedUploadSection.clipEndSec
+      existingMatch.sectionKey = targetSectionKey
+      existingMatch.status = 'ready'
+      existingMatch.error = ''
+      await existingMatch.save()
+      return res.status(200).json(existingMatch)
+    }
+  }
 
   const created = await DownloadedClip.create({
     storyId: req.body?.storyId || undefined,
     userId: req.session.user.id,
     sourceUid: String(req.body?.sourceUid || '').trim(),
     sourceUrl: rawSourceUrl,
-    normalizedUrl: rawSourceUrl.startsWith('http') ? normalizeMediaSourceUrl(rawSourceUrl) : '',
+    normalizedUrl,
+    thumbnailUrl: String(req.body?.thumbnailUrl || '').trim(),
+    mediaType: String(req.body?.mediaType || '').trim(),
     platform: rawSourceUrl.startsWith('http') ? detectMediaPlatform(rawSourceUrl) : 'video',
     assetKind: isImage ? 'image' : 'video',
     mimeType,
@@ -409,6 +529,9 @@ const uploadClipFile = async (req, res) => {
     fileName,
     localUrl,
     fileSizeBytes,
+    clipStartSec: parsedUploadSection.clipStartSec,
+    clipEndSec: parsedUploadSection.clipEndSec,
+    sectionKey: targetSectionKey,
     status: 'ready',
     error: ''
   })

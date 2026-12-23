@@ -8,7 +8,9 @@ const assetItemSchema = new mongoose.Schema({
   },
   content: { type: String, required: true, trim: true },
   sourceUid: { type: String, default: null },
-  sourceUrl: { type: String, default: '' }
+  sourceUrl: { type: String, default: '' },
+  clipStartSec: { type: Number, default: null },
+  clipEndSec: { type: Number, default: null }
 }, { _id: false })
 
 const scriptBeatSchema = new mongoose.Schema({

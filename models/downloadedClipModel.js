@@ -20,6 +20,9 @@ const downloadedClipSchema = new mongoose.Schema({
   fileName: { type: String, default: '' },
   localUrl: { type: String, default: '' },
   fileSizeBytes: { type: Number, default: 0 },
+  clipStartSec: { type: Number, default: null },
+  clipEndSec: { type: Number, default: null },
+  sectionKey: { type: String, default: 'full', index: true },
   status: {
     type: String,
     enum: ['downloading', 'ready', 'failed'],

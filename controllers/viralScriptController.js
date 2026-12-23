@@ -5,6 +5,8 @@ const NicheProfile = require('../models/nicheProfileModel')
 const DownloadedClip = require('../models/downloadedClipModel')
 const { ensureDefaultHipHopNiche } = require('../seeds/seedSources')
 const { fetchSinglePostByUrl } = require('../services/aggregatorService')
+const { resolveFfmpegBinary } = require('../adapters/mediaDownloader')
+const { normalizeClipSection } = require('../utils/clipSection')
 const {
   analyzeSingleContent,
   generateViralVariations,
@@ -29,15 +31,40 @@ const resolveNiche = async (nicheId) => {
   return ensureDefaultHipHopNiche()
 }
 
-const findLocalClipPath = async ({ userId, sourceUid, sourceUrl }) => {
-  const query = { userId, status: 'ready' }
+const findLocalClipForAnalysis = async ({ userId, sourceUid, sourceUrl, clipStartSec, clipEndSec }) => {
+  const query = { userId, status: 'ready', assetKind: 'video' }
   if (sourceUid) query.sourceUid = sourceUid
   else if (sourceUrl) query.sourceUrl = sourceUrl
-  else return ''
+  else return { localClipPath: '', alreadyTrimmed: false }
 
-  const clip = await DownloadedClip.findOne(query).sort({ createdAt: -1 }).lean()
-  if (!clip || !clip.fileName) return ''
-  return path.join(__dirname, '..', 'uploads', 'clips', clip.fileName)
+  const desiredSection = normalizeClipSection({
+    startSec: clipStartSec,
+    endSec: clipEndSec,
+    enforceDefault: false
+  })
+
+  if (desiredSection.hasSection) {
+    const exactSectionClip = await DownloadedClip.findOne({
+      ...query,
+      sectionKey: desiredSection.sectionKey
+    }).sort({ updatedAt: -1 }).lean()
+
+    if (exactSectionClip?.fileName) {
+      return {
+        localClipPath: path.join(__dirname, '..', 'uploads', 'clips', exactSectionClip.fileName),
+        alreadyTrimmed: true
+      }
+    }
+  }
+
+  const clip = await DownloadedClip.findOne(query).sort({ updatedAt: -1 }).lean()
+  if (!clip || !clip.fileName) return { localClipPath: '', alreadyTrimmed: false }
+
+  const clipHasSection = typeof clip.clipStartSec === 'number' && typeof clip.clipEndSec === 'number'
+  return {
+    localClipPath: path.join(__dirname, '..', 'uploads', 'clips', clip.fileName),
+    alreadyTrimmed: Boolean(!desiredSection.hasSection && clipHasSection && (clip.clipEndSec - clip.clipStartSec <= 45))
+  }
 }
 
 const analyzePost = async (req, res) => {
@@ -51,7 +78,9 @@ const analyzePost = async (req, res) => {
     text = '',
     transcript = '',
     authorHandle = '',
-    platform = ''
+    platform = '',
+    clipStartSec = null,
+    clipEndSec = null
   } = req.body
 
   let resolvedItem = sourceItem && typeof sourceItem === 'object' ? { ...sourceItem } : null
@@ -116,16 +145,22 @@ const analyzePost = async (req, res) => {
   }
 
   const niche = await resolveNiche(resolvedNicheId)
-  const localClipPath = await findLocalClipPath({
+  const { localClipPath, alreadyTrimmed } = await findLocalClipForAnalysis({
     userId: req.session.user.id,
     sourceUid: resolvedItem.uid,
-    sourceUrl: resolvedItem.url
+    sourceUrl: resolvedItem.url,
+    clipStartSec: clipStartSec ?? resolvedItem.clipStartSec,
+    clipEndSec: clipEndSec ?? resolvedItem.clipEndSec
   })
 
   const analysis = await analyzeSingleContent({
     sourceItem: resolvedItem,
     niche,
-    localClipPath
+    localClipPath,
+    localClipAlreadyTrimmed: alreadyTrimmed,
+    ffmpegBin: resolveFfmpegBinary(),
+    clipStartSec: clipStartSec ?? resolvedItem.clipStartSec,
+    clipEndSec: clipEndSec ?? resolvedItem.clipEndSec
   })
 
   const created = await ViralScript.create({
@@ -236,7 +271,15 @@ const updateViralScript = async (req, res) => {
   const doc = await ViralScript.findOne({ _id: req.params.id, userId: req.session.user.id })
   if (!doc) return res.status(404).json({ message: 'Viral script not found' })
 
-  const { targetAudienceSnapshot, variations, selectedVariationIndex } = req.body
+  const { targetAudienceSnapshot, variations, selectedVariationIndex, sourceItem } = req.body
+  if (sourceItem && typeof sourceItem === 'object') {
+    if (sourceItem.clipStartSec !== undefined) {
+      doc.sourceItem.clipStartSec = typeof sourceItem.clipStartSec === 'number' ? sourceItem.clipStartSec : null
+    }
+    if (sourceItem.clipEndSec !== undefined) {
+      doc.sourceItem.clipEndSec = typeof sourceItem.clipEndSec === 'number' ? sourceItem.clipEndSec : null
+    }
+  }
   if (targetAudienceSnapshot && typeof targetAudienceSnapshot === 'object') {
     doc.targetAudienceSnapshot = {
       identityCallouts: Array.isArray(targetAudienceSnapshot.identityCallouts)

@@ -1,9 +1,14 @@
 const { generateStructuredJson } = require('../utils/llmClient')
+const {
+  normalizeClipSection,
+  filterTranscriptTextBySection,
+  formatSecToTimestamp
+} = require('../utils/clipSection')
 
 const ASSET_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['tag', 'content', 'sourceUid', 'sourceUrl'],
+  required: ['tag', 'content', 'sourceUid', 'sourceUrl', 'clipStartSec', 'clipEndSec'],
   properties: {
     tag: {
       type: String === 'string' ? 'string' : 'string',
@@ -11,7 +16,9 @@ const ASSET_SCHEMA = {
     },
     content: { type: 'string' },
     sourceUid: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-    sourceUrl: { type: 'string' }
+    sourceUrl: { type: 'string' },
+    clipStartSec: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+    clipEndSec: { anyOf: [{ type: 'number' }, { type: 'null' }] }
   }
 }
 
@@ -74,7 +81,7 @@ STYLE & VOICE:
   2. informationBlock (the spoken factual breakdown paragraph)
   3. assets: 4-7 tagged items using exact tags:
      - IMAGE: specific graphic, screenshot, file photo, or comparison card to show
-     - VIDEO: specific B-roll or clip cue to roll (include fair-use trim notes if needed)
+     - VIDEO: specific short reaction clip section to roll. NEVER call for downloading/rolling an entire video — select ONLY the exact section needed for the reaction (typically 8–25 seconds, max 45 seconds) and populate clipStartSec & clipEndSec in seconds (using [MM:SS] transcript timestamps and durationSec when available, or 0 to 20 for short social clips). On all non-VIDEO assets, set clipStartSec and clipEndSec to null.
      - TEXT: exact on-screen overlay text card summarizing key facts/dates/quotes
      - NOTE: producer/delivery note for the creator
      - DO NOT: strict legal/editorial line not to cross on this beat
@@ -89,16 +96,34 @@ CRITICAL SAFETY & ACCURACY RULES:
 }
 
 const buildCompactSources = (items = []) =>
-  items.map(item => ({
-    uid: item.uid,
-    platform: item.platform,
-    sourceName: item.sourceName,
-    authorHandle: item.authorHandle || '',
-    title: String(item.title || '').slice(0, 220),
-    text: String(item.text || '').slice(0, 750),
-    url: item.url,
-    publishedAt: item.publishedAt
-  }))
+  items.map(item => {
+    const preselectedSection = normalizeClipSection({
+      startSec: item.clipStartSec,
+      endSec: item.clipEndSec,
+      durationSec: item.durationSec,
+      enforceDefault: false
+    })
+    const scopedTranscript = preselectedSection.hasSection
+      ? filterTranscriptTextBySection(item.transcript, preselectedSection.clipStartSec, preselectedSection.clipEndSec, 2200)
+      : String(item.transcript || '').slice(0, 2200)
+
+    return {
+      uid: item.uid,
+      platform: item.platform,
+      sourceName: item.sourceName,
+      authorHandle: item.authorHandle || '',
+      mediaType: item.mediaType || '',
+      durationSec: Number(item.durationSec) || 0,
+      requiredClipSection: preselectedSection.hasSection
+        ? { clipStartSec: preselectedSection.clipStartSec, clipEndSec: preselectedSection.clipEndSec }
+        : null,
+      title: String(item.title || '').slice(0, 220),
+      text: String(item.text || '').slice(0, 750),
+      transcript: scopedTranscript,
+      url: item.url,
+      publishedAt: item.publishedAt
+    }
+  })
 
 const formatCommentaryCue = (raw = '') => {
   const clean = String(raw || '').trim()
@@ -130,11 +155,38 @@ const validateAndSanitizeBeats = (rawBeats = [], sourceLookup = new Map()) => {
             sourceUrl = exact ? exact.url : ''
           }
 
+          let clipStartSec = null
+          let clipEndSec = null
+          let contentText = String(a.content || sourceUrl || '').trim()
+
+          if (tag === 'VIDEO') {
+            const fallbackStart = matchedSource?.requiredClipSection?.clipStartSec ?? a.clipStartSec
+            const fallbackEnd = matchedSource?.requiredClipSection?.clipEndSec ?? a.clipEndSec
+            const section = normalizeClipSection({
+              startSec: fallbackStart,
+              endSec: fallbackEnd,
+              durationSec: matchedSource?.durationSec || 0,
+              defaultDurationSec: 22,
+              maxDurationSec: 60,
+              enforceDefault: Boolean(sourceUrl)
+            })
+            if (section.hasSection) {
+              clipStartSec = section.clipStartSec
+              clipEndSec = section.clipEndSec
+              const stamp = `${formatSecToTimestamp(clipStartSec)}–${formatSecToTimestamp(clipEndSec)}`
+              if (contentText && !/\d{1,2}:\d{2}/.test(contentText)) {
+                contentText = `${contentText} (Section ${stamp})`
+              }
+            }
+          }
+
           return {
             tag,
-            content: String(a.content || sourceUrl || '').trim(),
+            content: contentText,
             sourceUid: matchedSource ? matchedSource.uid : null,
-            sourceUrl
+            sourceUrl,
+            clipStartSec,
+            clipEndSec
           }
         })
         .filter(a => a.content || a.sourceUrl)

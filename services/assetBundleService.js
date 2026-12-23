@@ -5,6 +5,11 @@ const DownloadedClip = require('../models/downloadedClipModel')
 const StoryProject = require('../models/storyProjectModel')
 const { normalizeMediaSourceUrl, mapWithConcurrency } = require('../utils/handleValidator')
 const {
+  DEFAULT_REACTION_CLIP_SEC,
+  MAX_REACTION_CLIP_SEC,
+  normalizeClipSection
+} = require('../utils/clipSection')
+const {
   CLIPS_DIR,
   isAllowedMediaUrl,
   isSafePublicImageUrl,
@@ -152,12 +157,24 @@ const prepareScriptAssetsFolder = async ({ script, userId }) => {
         return
       }
 
-      const dedupKey = `${normalizedUrl || effectiveUrl}::${wantsImage ? 'img' : 'vid'}`
+      const dedupSection = wantsImage
+        ? { clipStartSec: null, clipEndSec: null, sectionKey: 'image' }
+        : normalizeClipSection({
+            startSec: asset.clipStartSec,
+            endSec: asset.clipEndSec,
+            durationSec: matchedItem?.durationSec || 0,
+            defaultDurationSec: DEFAULT_REACTION_CLIP_SEC,
+            maxDurationSec: MAX_REACTION_CLIP_SEC,
+            enforceDefault: true
+          })
+
+      const dedupKey = `${normalizedUrl || effectiveUrl}::${wantsImage ? 'img' : 'vid'}::${dedupSection.sectionKey}`
       if (seenKeys.has(dedupKey)) return
       seenKeys.add(dedupKey)
 
       const platform = detectMediaPlatform(effectiveUrl || directMediaUrl)
-      const baseDescriptive = `beat-${pad2(beat.beatNumber)}-${slugify(beat.heading, 38)}-${platform}`
+      const rangeSuffix = wantsImage ? '' : `-${dedupSection.sectionKey}s`
+      const baseDescriptive = `beat-${pad2(beat.beatNumber)}-${slugify(beat.heading, 34)}-${platform}${rangeSuffix}`
 
       downloadQueue.push({
         beatNumber: beat.beatNumber,
@@ -172,6 +189,9 @@ const prepareScriptAssetsFolder = async ({ script, userId }) => {
         mediaType: itemMediaType,
         preferImage: wantsImage,
         platform,
+        clipStartSec: dedupSection.clipStartSec,
+        clipEndSec: dedupSection.clipEndSec,
+        sectionKey: dedupSection.sectionKey,
         baseDescriptive
       })
     })
@@ -187,6 +207,7 @@ const prepareScriptAssetsFolder = async ({ script, userId }) => {
           { sourceUrl: job.sourceUrl }
         ],
         assetKind: expectedAssetKind,
+        ...(job.preferImage ? {} : { sectionKey: job.sectionKey }),
         status: 'ready'
       }).sort({ updatedAt: -1 })
 
@@ -200,7 +221,9 @@ const prepareScriptAssetsFolder = async ({ script, userId }) => {
           thumbnailUrl: job.thumbnailUrl,
           mediaType: job.mediaType,
           preferImage: job.preferImage,
-          allowImageFallback: Boolean(job.preferImage)
+          allowImageFallback: Boolean(job.preferImage),
+          clipStartSec: job.clipStartSec,
+          clipEndSec: job.clipEndSec
         })
 
         if (existing) {
@@ -209,6 +232,9 @@ const prepareScriptAssetsFolder = async ({ script, userId }) => {
           existing.fileSizeBytes = result.fileSizeBytes
           existing.assetKind = result.assetKind || 'video'
           existing.mimeType = result.mimeType || 'video/mp4'
+          existing.clipStartSec = job.clipStartSec
+          existing.clipEndSec = job.clipEndSec
+          existing.sectionKey = job.sectionKey
           existing.status = 'ready'
           existing.error = ''
           await existing.save()
@@ -229,6 +255,9 @@ const prepareScriptAssetsFolder = async ({ script, userId }) => {
             fileName: result.fileName,
             localUrl: result.localUrl,
             fileSizeBytes: result.fileSizeBytes,
+            clipStartSec: job.clipStartSec,
+            clipEndSec: job.clipEndSec,
+            sectionKey: job.sectionKey,
             status: 'ready'
           })
         }

@@ -152,7 +152,9 @@ const updateScript = async (req, res) => {
             tag: a.tag || 'NOTE',
             content: String(a.content || '').trim(),
             sourceUid: a.sourceUid || null,
-            sourceUrl: String(a.sourceUrl || '').trim()
+            sourceUrl: String(a.sourceUrl || '').trim(),
+            clipStartSec: typeof a.clipStartSec === 'number' && Number.isFinite(a.clipStartSec) ? a.clipStartSec : null,
+            clipEndSec: typeof a.clipEndSec === 'number' && Number.isFinite(a.clipEndSec) ? a.clipEndSec : null
           }))
         : [],
       commentaryCue: String(b.commentaryCue || '').trim(),

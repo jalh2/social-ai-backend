@@ -1,6 +1,7 @@
 const TrackedSource = require('../models/trackedSourceModel')
 const { isApifyConfigured, getActorId, runActorSync } = require('../utils/apifyClient')
 const { normalizeItem, computeOutlierRatio } = require('../utils/normalizeItem')
+const { formatTranscriptSegmentsWithTimestamps, formatSecToTimestamp } = require('../utils/clipSection')
 const {
   buildPlatformProfileUrl,
   validateHandleSyntax,
@@ -51,7 +52,7 @@ const tryFetchTranscript = async (videoId) => {
       new Promise((_, reject) => setTimeout(() => reject(new Error('transcript timeout')), 3500))
     ])
     if (!Array.isArray(segments) || segments.length === 0) return ''
-    return segments.map(s => s.text).join(' ').replace(/\s+/g, ' ').trim().slice(0, 3500)
+    return formatTranscriptSegmentsWithTimestamps(segments, { maxChars: 4200 })
   } catch {
     return ''
   }
@@ -68,7 +69,16 @@ const mapRawYouTubeVideo = (raw, { matchedSource, matchedFrom, creatorAvgViews =
   const durationSec = parseDurationToSec(raw.duration)
 
   const subtitleText = Array.isArray(raw.subtitles)
-    ? raw.subtitles.map(s => s.plaintext || s.text || '').join(' ').trim()
+    ? raw.subtitles
+        .map(s => {
+          const txt = String(s?.plaintext || s?.text || '').trim()
+          if (!txt) return ''
+          const start = Number(s?.start ?? s?.offset)
+          return Number.isFinite(start) && start >= 0 ? `[${formatSecToTimestamp(start)}] ${txt}` : txt
+        })
+        .filter(Boolean)
+        .join(' ')
+        .trim()
     : String(raw.transcript || '')
 
   const weight = matchedSource

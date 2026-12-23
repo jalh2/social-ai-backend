@@ -29,7 +29,9 @@ const viralSceneSchema = new mongoose.Schema({
   spokenLines: { type: String, default: '' },
   onScreenText: { type: String, default: '' },
   visualDirection: { type: String, default: '' },
-  durationEstSec: { type: Number, default: 6 }
+  durationEstSec: { type: Number, default: 6 },
+  clipStartSec: { type: Number, default: null },
+  clipEndSec: { type: Number, default: null }
 }, { _id: false })
 
 const directorCardSchema = new mongoose.Schema({
@@ -62,6 +64,8 @@ const sourceItemSnapshotSchema = new mongoose.Schema({
   mediaType: { type: String, default: 'video' },
   mediaUrl: { type: String, default: '' },
   durationSec: { type: Number, default: 0 },
+  clipStartSec: { type: Number, default: null },
+  clipEndSec: { type: Number, default: null },
   metrics: {
     views: { type: Number, default: 0 },
     likes: { type: Number, default: 0 },
@@ -104,7 +108,12 @@ const viralScriptSchema = new mongoose.Schema({
     hookVisual: { type: String, default: '' },
     retentionMechanisms: { type: [String], default: [] },
     reward: { type: String, default: '' },
-    scriptStructure: { type: [String], default: [] }
+    scriptStructure: { type: [String], default: [] },
+    reactionClipWindow: {
+      startSec: { type: Number, default: 0 },
+      endSec: { type: Number, default: 20 },
+      reason: { type: String, default: '' }
+    }
   },
   variations: { type: [viralVariationSchema], default: [] },
   selectedVariationIndex: { type: Number, default: 0 },

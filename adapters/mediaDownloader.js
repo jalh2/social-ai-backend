@@ -14,6 +14,11 @@ try {
 }
 const { isPrivateOrLocalHost, normalizeMediaSourceUrl } = require('../utils/handleValidator')
 const { isApifyConfigured, getActorId, runActorSync } = require('../utils/apifyClient')
+const {
+  DEFAULT_REACTION_CLIP_SEC,
+  MAX_REACTION_CLIP_SEC,
+  normalizeClipSection
+} = require('../utils/clipSection')
 
 const execFileAsync = promisify(execFile)
 
@@ -149,10 +154,42 @@ const buildExecEnv = () => {
   return env
 }
 
+const findWinGetFfmpegBinary = () => {
+  if (process.platform !== 'win32') return ''
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
+  const linkPath = path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe')
+  if (fs.existsSync(linkPath)) return linkPath
+
+  const packagesDir = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages')
+  if (!fs.existsSync(packagesDir)) return ''
+  try {
+    const gyanDirs = fs
+      .readdirSync(packagesDir, { withFileTypes: true })
+      .filter(d => d.isDirectory() && d.name.toLowerCase().startsWith('gyan.ffmpeg'))
+      .map(d => path.join(packagesDir, d.name))
+
+    const queue = gyanDirs.map(dir => ({ dir, depth: 0 }))
+    while (queue.length > 0) {
+      const { dir, depth } = queue.shift()
+      let entries = []
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { continue }
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name)
+        if (entry.isFile() && entry.name.toLowerCase() === 'ffmpeg.exe') return full
+        if (entry.isDirectory() && depth < 4) queue.push({ dir: full, depth: depth + 1 })
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return ''
+}
+
 const resolveFfmpegBinary = () => {
   const candidates = [
     process.env.FFMPEG_PATH,
     ffmpegStaticPath,
+    findWinGetFfmpegBinary(),
     process.platform !== 'win32' ? '/usr/local/bin/ffmpeg' : '',
     process.platform !== 'win32' ? '/usr/bin/ffmpeg' : ''
   ].filter(Boolean)
@@ -522,8 +559,33 @@ const hasValidVideoMagicBytes = (filePath) => {
   }
 }
 
-const tryDirectVideoDownload = async ({ directUrl, platform, baseName }) => {
+const trimLocalVideoWithFfmpeg = async ({ inputPath, outputPath, clipStartSec, clipEndSec }) => {
+  const ffmpegBin = resolveFfmpegBinary()
+  if (!ffmpegBin || typeof clipStartSec !== 'number' || typeof clipEndSec !== 'number') {
+    return false
+  }
+  await execFileAsync(
+    ffmpegBin,
+    [
+      '-y',
+      '-ss', String(clipStartSec),
+      '-to', String(clipEndSec),
+      '-i', inputPath,
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac',
+      '-movflags', '+faststart',
+      outputPath
+    ],
+    { timeout: 90000, maxBuffer: 8 * 1024 * 1024, env: buildExecEnv() }
+  )
+  return fs.existsSync(outputPath) && fs.statSync(outputPath).size > 0
+}
+
+const tryDirectVideoDownload = async ({ directUrl, platform, baseName, clipStartSec = null, clipEndSec = null }) => {
   const tempPath = path.join(CLIPS_DIR, `${baseName}.part`)
+  const rawPath = path.join(CLIPS_DIR, `${baseName}-raw.mp4`)
   const finalPath = path.join(CLIPS_DIR, `${baseName}.mp4`)
 
   const headers = {
@@ -573,7 +635,28 @@ const tryDirectVideoDownload = async ({ directUrl, platform, baseName }) => {
       return null
     }
 
-    fs.renameSync(tempPath, finalPath)
+    if (typeof clipStartSec === 'number' && typeof clipEndSec === 'number' && resolveFfmpegBinary()) {
+      fs.renameSync(tempPath, rawPath)
+      try {
+        const trimmed = await trimLocalVideoWithFfmpeg({
+          inputPath: rawPath,
+          outputPath: finalPath,
+          clipStartSec,
+          clipEndSec
+        })
+        if (!trimmed) {
+          fs.renameSync(rawPath, finalPath)
+        }
+      } catch {
+        if (fs.existsSync(rawPath) && !fs.existsSync(finalPath)) {
+          fs.renameSync(rawPath, finalPath)
+        }
+      } finally {
+        try { if (fs.existsSync(rawPath)) fs.unlinkSync(rawPath) } catch {}
+      }
+    } else {
+      fs.renameSync(tempPath, finalPath)
+    }
     const stats = fs.statSync(finalPath)
     const fileName = path.basename(finalPath)
 
@@ -583,10 +666,13 @@ const tryDirectVideoDownload = async ({ directUrl, platform, baseName }) => {
       fileSizeBytes: stats.size,
       assetKind: 'video',
       mimeType: 'video/mp4',
-      tierUsed: 'direct_cdn'
+      tierUsed: 'direct_cdn',
+      clipStartSec,
+      clipEndSec
     }
   } catch {
     try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath) } catch {}
+    try { if (fs.existsSync(rawPath)) fs.unlinkSync(rawPath) } catch {}
     return null
   }
 }
@@ -684,10 +770,10 @@ const formatDownloadError = (err, platform = '') => {
     lower.includes("confirm you're not a bot") ||
     lower.includes('no player url available')
   ) {
-    return 'YouTube blocked this cloud server IP with a bot check. Click "Attach File" on the card to upload an MP4 directly, or set YTDLP_COOKIES_BASE64 / YTDLP_PROXY in Render Environment Variables.'
+    return 'Cloud server IP was blocked by YouTube bot verification. Start the Local Companion Server on your PC (run `node local-clipper.js` on 127.0.0.1:4789) and click Download Clip again to fetch via your residential IP, or click Attach File.'
   }
   if (lower.includes('login required') || lower.includes('rate-limit reached') || lower.includes('requested content is not available')) {
-    return `${platform ? platform.toUpperCase() : 'Platform'} requires authentication for this URL. Configure APIFY_API_TOKEN or YTDLP_COOKIES_BASE64 in backend/.env.`
+    return `${platform ? platform.toUpperCase() : 'Platform'} blocked cloud IP access for this URL. Start the Local Companion Server (` + '`node local-clipper.js`' + `) on your PC and click Download Clip again, or click Attach File.`
   }
   if (lower.includes('private video') || lower.includes('this account is private')) {
     return 'This post/video is private and cannot be downloaded.'
@@ -708,18 +794,25 @@ let jsRuntimesFlagSupported = true
  * (bypasses datacenter webpage bot walls & missing `PLAYER_JS_URL`), multi-pass retry,
  * and Full-HD vertical (1080x1920) + horizontal (1920x1080) H.264/AAC MP4 preference.
  */
-const runYtDlpDownload = async ({ url, baseName, platform }) => {
+const runYtDlpDownload = async ({ url, baseName, platform, clipStartSec = null, clipEndSec = null }) => {
   const outputTemplate = path.join(CLIPS_DIR, `${baseName}.%(ext)s`)
   const expectedMp4 = path.join(CLIPS_DIR, `${baseName}.mp4`)
   const cookiesFile = resolveCookiesFilePath()
+  const ffmpegBin = resolveFfmpegBinary()
+  const hasSection =
+    typeof clipStartSec === 'number' &&
+    typeof clipEndSec === 'number' &&
+    clipEndSec > clipStartSec &&
+    Boolean(ffmpegBin)
 
   const buildArgs = ({
     includeJsRuntime = true,
     youtubeExtractorArgs = '',
-    includeCookies = true
+    includeCookies = true,
+    useDownloadSections = hasSection,
+    customOutputTemplate = outputTemplate
   } = {}) => {
     const args = [
-      url,
       '--no-playlist',
       '--force-ipv4',
       '--socket-timeout', '25',
@@ -727,8 +820,14 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
       '--fragment-retries', '2',
       '-f', 'bv*[width<=1920][height<=1920][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[width<=1920][height<=1920][ext=mp4]+ba[ext=m4a]/b[width<=1920][height<=1920][ext=mp4]/bv*+ba/b',
       '--merge-output-format', 'mp4',
-      '-o', outputTemplate
+      '-o', customOutputTemplate
     ]
+
+    if (useDownloadSections) {
+      args.push('--download-sections', `*${clipStartSec}-${clipEndSec}`, '--force-keyframes-at-cuts')
+    } else {
+      args.push('--max-filesize', '120M')
+    }
 
     // IMPORTANT: Never force a Desktop Windows User-Agent on YouTube — it breaks yt-dlp's mobile/TV Innertube clients!
     if (platform !== 'youtube') {
@@ -745,7 +844,6 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
       args.push('--js-runtimes', 'node')
     }
 
-    const ffmpegBin = resolveFfmpegBinary()
     if (ffmpegBin) {
       args.push('--ffmpeg-location', ffmpegBin)
     }
@@ -758,6 +856,7 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
       args.push('--cookies', cookiesFile)
     }
 
+    args.push('--', url)
     return args
   }
 
@@ -827,7 +926,37 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
       throw botCheckErr || errors[0]
     }
   } else {
-    await invoke({ youtubeExtractorArgs: '', includeCookies: true })
+    try {
+      await invoke({ youtubeExtractorArgs: '', includeCookies: true, useDownloadSections: hasSection })
+    } catch (nonYtErr) {
+      // Fallback for short social CDN URLs (IG/TikTok/X) that reject FFmpeg HTTP range headers:
+      // download short clip capped at 120M, immediately trim locally to [clipStartSec, clipEndSec], and delete raw file.
+      if (hasSection && !isNoVideoInPostError(nonYtErr?.stderr || nonYtErr?.message)) {
+        const rawBase = `${baseName}-raw`
+        const rawTemplate = path.join(CLIPS_DIR, `${rawBase}.%(ext)s`)
+        await invoke({
+          youtubeExtractorArgs: '',
+          includeCookies: true,
+          useDownloadSections: false,
+          customOutputTemplate: rawTemplate
+        })
+        const rawMatches = fs.readdirSync(CLIPS_DIR).filter(f => f.startsWith(rawBase) && !f.endsWith('.part'))
+        if (!rawMatches.length) throw nonYtErr
+        const rawPath = path.join(CLIPS_DIR, rawMatches[0])
+        try {
+          await trimLocalVideoWithFfmpeg({
+            inputPath: rawPath,
+            outputPath: expectedMp4,
+            clipStartSec,
+            clipEndSec
+          })
+        } finally {
+          try { fs.unlinkSync(rawPath) } catch {}
+        }
+      } else {
+        throw nonYtErr
+      }
+    }
   }
 
   let finalFile = expectedMp4
@@ -848,7 +977,9 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
     fileSizeBytes: stats.size,
     assetKind: 'video',
     mimeType: 'video/mp4',
-    tierUsed: 'yt_dlp'
+    tierUsed: 'yt_dlp',
+    clipStartSec,
+    clipEndSec
   }
 }
 
@@ -980,10 +1111,13 @@ const downloadClip = async ({
   thumbnailUrl = '',
   mediaType = '',
   preferImage = false,
-  allowImageFallback = false
+  allowImageFallback = false,
+  clipStartSec = null,
+  clipEndSec = null
 }) => {
   const normalizedType = String(mediaType || '').toLowerCase()
   const platform = detectMediaPlatform(url || directMediaUrl || thumbnailUrl)
+  const allowApifyMediaFallback = String(process.env.ALLOW_APIFY_MEDIA_DOWNLOAD || '').trim().toLowerCase() === 'true'
 
   if (preferImage || normalizedType === 'image' || normalizedType === 'carousel') {
     const primaryImg = isDirectBinaryCandidateUrl(directMediaUrl, url) ? directMediaUrl : thumbnailUrl
@@ -995,7 +1129,7 @@ const downloadClip = async ({
         title
       })
     }
-    if (isAllowedMediaUrl(url) && isApifyConfigured()) {
+    if (isAllowedMediaUrl(url) && allowApifyMediaFallback && isApifyConfigured()) {
       const apifyImg = await tryApifyMediaFallback({
         url,
         platform,
@@ -1035,25 +1169,43 @@ const downloadClip = async ({
     throw err
   }
 
-  fs.mkdirSync(CLIPS_DIR, { recursive: true })
-  const baseName = `${Date.now()}-${sanitizeBaseName(title)}`
+  // Enforce section-only downloading: never pull an entire long-form video
+  const section = normalizeClipSection({
+    startSec: clipStartSec,
+    endSec: clipEndSec,
+    defaultDurationSec: DEFAULT_REACTION_CLIP_SEC,
+    maxDurationSec: MAX_REACTION_CLIP_SEC,
+    enforceDefault: true
+  })
 
-  // Tier 1: Direct CDN MP4 stream if already extracted by Apify
+  fs.mkdirSync(CLIPS_DIR, { recursive: true })
+  const baseName = `${Date.now()}-${sanitizeBaseName(title)}-${section.sectionKey}s`
+
+  // Tier 1: Direct CDN MP4 stream if already extracted, trimmed locally to [clipStartSec, clipEndSec]
   if (directMediaUrl && isDirectBinaryCandidateUrl(directMediaUrl, url)) {
     const directResult = await tryDirectVideoDownload({
       directUrl: directMediaUrl,
       platform,
-      baseName
+      baseName,
+      clipStartSec: section.clipStartSec,
+      clipEndSec: section.clipEndSec
     })
     if (directResult) {
-      return directResult
+      return { ...directResult, sectionKey: section.sectionKey }
     }
   }
 
-  // Tier 2: Hardened yt-dlp
+  // Tier 2: Hardened yt-dlp downloading ONLY the [clipStartSec, clipEndSec] section
   let ytDlpErr = null
   try {
-    return await runYtDlpDownload({ url, baseName, platform })
+    const ytRes = await runYtDlpDownload({
+      url,
+      baseName,
+      platform,
+      clipStartSec: section.clipStartSec,
+      clipEndSec: section.clipEndSec
+    })
+    return { ...ytRes, sectionKey: section.sectionKey }
   } catch (err) {
     ytDlpErr = err
   }
@@ -1067,20 +1219,23 @@ const downloadClip = async ({
         title
       })
     } catch {
-      // continue to Tier 3
+      // continue
     }
   }
 
-  // Tier 3: Apify single-post media resolution fallback
-  const apifyFallback = await tryApifyMediaFallback({
-    url,
-    platform,
-    baseName,
-    title,
-    allowImageFallback
-  })
-  if (apifyFallback) {
-    return apifyFallback
+  // Tier 3: Apify video download fallback is DISABLED by default to avoid expensive Apify actor runs
+  // (users use Option B Local Companion Server `local-clipper.js` on 127.0.0.1:4789 instead).
+  if (allowApifyMediaFallback) {
+    const apifyFallback = await tryApifyMediaFallback({
+      url,
+      platform,
+      baseName,
+      title,
+      allowImageFallback
+    })
+    if (apifyFallback) {
+      return { ...apifyFallback, clipStartSec: section.clipStartSec, clipEndSec: section.clipEndSec, sectionKey: section.sectionKey }
+    }
   }
 
   const friendlyMessage = formatDownloadError(ytDlpErr, platform)
