@@ -53,7 +53,8 @@ const TRUSTED_CDN_DOMAINS = [
   'ytimg.com',
   'ggpht.com',
   'googlevideo.com',
-  'apify.com'
+  'apify.com',
+  'apifyusercontent.com'
 ]
 
 const BROWSER_UA =
@@ -473,13 +474,20 @@ const ensureYtDlpBinary = async () => {
 
 const resolveYtDlpBinary = () => (cachedRunner ? cachedRunner.displayPath : 'yt-dlp')
 
+const isApifyMediaFallbackEnabled = () => {
+  if (!isApifyConfigured()) return false
+  const raw = String(process.env.ALLOW_APIFY_MEDIA_DOWNLOAD ?? 'true').trim().toLowerCase()
+  return raw !== 'false' && raw !== '0' && raw !== 'no' && raw !== 'off'
+}
+
 const getMediaToolsStatus = () => {
   const ffmpegBin = resolveFfmpegBinary()
   return {
     ytDlpReady: Boolean(cachedRunner),
     ytDlpVersion: cachedRunner?.version || null,
     ytDlpRunner: cachedRunner?.displayPath || null,
-    ffmpegReady: Boolean(ffmpegBin)
+    ffmpegReady: Boolean(ffmpegBin),
+    apifyMediaFallbackEnabled: isApifyMediaFallbackEnabled()
   }
 }
 
@@ -564,15 +572,18 @@ const trimLocalVideoWithFfmpeg = async ({ inputPath, outputPath, clipStartSec, c
   if (!ffmpegBin || typeof clipStartSec !== 'number' || typeof clipEndSec !== 'number') {
     return false
   }
+  const durationSec = Math.max(1, Number((clipEndSec - clipStartSec).toFixed(2)))
   await execFileAsync(
     ffmpegBin,
     [
       '-y',
       '-ss', String(clipStartSec),
-      '-to', String(clipEndSec),
       '-i', inputPath,
+      '-t', String(durationSec),
       '-c:v', 'libx264',
-      '-preset', 'veryfast',
+      '-preset', 'ultrafast',
+      '-crf', '23',
+      '-threads', '2',
       '-pix_fmt', 'yuv420p',
       '-c:a', 'aac',
       '-movflags', '+faststart',
@@ -768,12 +779,22 @@ const formatDownloadError = (err, platform = '') => {
     lower.includes('sign in to confirm') ||
     lower.includes('confirm you’re not a bot') ||
     lower.includes("confirm you're not a bot") ||
-    lower.includes('no player url available')
+    lower.includes('no player url available') ||
+    lower.includes('failed to extract any player response')
   ) {
-    return 'Cloud server IP was blocked by YouTube bot verification. Start the Local Companion Server on your PC (run `node local-clipper.js` on 127.0.0.1:4789) and click Download Clip again to fetch via your residential IP, or click Attach File.'
+    return 'YouTube blocked direct cloud server extraction for this video. Please retry or attach the clip manually.'
+  }
+  if (lower.includes('apify monthly usage limit') || lower.includes('apify_quota_exceeded')) {
+    return 'Cloud video fallback quota was reached. Please check your Apify usage limit or attach the clip manually.'
+  }
+  if (lower.includes('apify auth failed') || lower.includes('apify_auth_failed')) {
+    return 'Cloud video fallback authentication failed. Please verify APIFY_API_TOKEN on the backend.'
+  }
+  if (lower.includes('timed out') || lower.includes('apify_timeout')) {
+    return 'Video download timed out while fetching from the source platform. Please try again.'
   }
   if (lower.includes('login required') || lower.includes('rate-limit reached') || lower.includes('requested content is not available')) {
-    return `${platform ? platform.toUpperCase() : 'Platform'} blocked cloud IP access for this URL. Start the Local Companion Server (` + '`node local-clipper.js`' + `) on your PC and click Download Clip again, or click Attach File.`
+    return `${platform ? platform.toUpperCase() : 'Platform'} blocked direct cloud access for this URL. Please retry or attach the clip manually.`
   }
   if (lower.includes('private video') || lower.includes('this account is private')) {
     return 'This post/video is private and cannot be downloaded.'
@@ -861,8 +882,9 @@ const runYtDlpDownload = async ({ url, baseName, platform, clipStartSec = null, 
   }
 
   const runner = await ensureYtDlpRunner()
+  const fastFailForFallback = platform === 'youtube' && isApifyMediaFallbackEnabled() && !cookiesFile && !process.env.YTDLP_PROXY
   const execOpts = {
-    timeout: 150000,
+    timeout: fastFailForFallback ? 35000 : 150000,
     maxBuffer: 10 * 1024 * 1024,
     env: buildExecEnv()
   }
@@ -986,10 +1008,21 @@ const runYtDlpDownload = async ({ url, baseName, platform, clipStartSec = null, 
 /**
  * Tier 3: Apify single-post media resolution fallback when yt-dlp is blocked on cloud IPs
  * (including YouTube cloud datacenter IP blocks on Render, plus IG/TikTok/X/FB).
+ * Always trims downloaded videos to [clipStartSec, clipEndSec] when FFmpeg is available.
  */
-const tryApifyMediaFallback = async ({ url, platform, baseName, title, allowImageFallback }) => {
-  if (!isApifyConfigured()) return null
-  if (!['youtube', 'instagram', 'tiktok', 'x', 'facebook'].includes(platform)) return null
+const tryApifyMediaFallback = async ({
+  url,
+  platform,
+  baseName,
+  title,
+  allowImageFallback,
+  clipStartSec = null,
+  clipEndSec = null
+}) => {
+  if (!isApifyConfigured()) return { result: null, error: null }
+  if (!['youtube', 'instagram', 'tiktok', 'x', 'facebook'].includes(platform)) return { result: null, error: null }
+
+  let lastError = null
 
   try {
     if (platform === 'youtube') {
@@ -999,11 +1032,13 @@ const tryApifyMediaFallback = async ({ url, platform, baseName, title, allowImag
         ? fs.readFileSync(cookiesPath, 'utf8')
         : ''
 
+      // Single actor run with residentialProxyMode='fallback': tries free paths first ($0 proxy cost)
+      // and only triggers residential proxy if YouTube blocks the free attempt (capped at $0.35).
       const baseInput = {
         urls: [{ url }],
         quality: '720',
         format: 'default',
-        residentialProxyMode: 'disabled'
+        residentialProxyMode: 'fallback'
       }
       if (youtubeCookies) baseInput.youtubeCookies = youtubeCookies
       if (process.env.YTDLP_PROXY && String(process.env.YTDLP_PROXY).trim()) {
@@ -1013,34 +1048,28 @@ const tryApifyMediaFallback = async ({ url, platform, baseName, title, allowImag
       const rawItems = await runActorSync(
         ytDlActor,
         baseInput,
-        { actorTimeoutSecs: 300, timeoutSecs: 75, maxItems: 1 }
+        { actorTimeoutSecs: 180, timeoutSecs: 65, maxItems: 1, maxTotalChargeUsd: 0.35 }
       )
       const first = rawItems[0]
       const kvVideoUrl = first?.downloadUrl || first?.videoUrl || first?.url || ''
       if (first?.status === 'success' && kvVideoUrl && isDirectBinaryCandidateUrl(kvVideoUrl, url)) {
-        const downloaded = await tryDirectVideoDownload({ directUrl: kvVideoUrl, platform, baseName })
+        const downloaded = await tryDirectVideoDownload({
+          directUrl: kvVideoUrl,
+          platform,
+          baseName,
+          clipStartSec,
+          clipEndSec
+        })
         if (downloaded) {
-          return { ...downloaded, tierUsed: 'apify_youtube_kv' }
+          return { result: { ...downloaded, tierUsed: 'apify_youtube_kv' }, error: null }
         }
+        lastError = new Error('Apify returned a YouTube video link, but downloading or trimming the file failed.')
+      } else if (first?.error) {
+        lastError = new Error(`Apify YouTube fallback failed: ${String(first.error).slice(0, 220)}`)
+      } else {
+        lastError = new Error('Apify YouTube fallback did not return a downloadable video URL.')
       }
-
-      // If standard Apify path was also bot-blocked on a specific video, retry once at 480p with residential fallback capped at $0.35
-      if (first?.status === 'failed' && /bot|block|sign in|403|player response/i.test(String(first?.error || ''))) {
-        const resItems = await runActorSync(
-          ytDlActor,
-          { ...baseInput, quality: '480', residentialProxyMode: 'fallback' },
-          { actorTimeoutSecs: 300, timeoutSecs: 85, maxItems: 1, maxTotalChargeUsd: 0.35 }
-        )
-        const rFirst = resItems[0]
-        const rVideoUrl = rFirst?.downloadUrl || rFirst?.videoUrl || ''
-        if (rFirst?.status === 'success' && rVideoUrl && isDirectBinaryCandidateUrl(rVideoUrl, url)) {
-          const downloaded = await tryDirectVideoDownload({ directUrl: rVideoUrl, platform, baseName })
-          if (downloaded) {
-            return { ...downloaded, tierUsed: 'apify_youtube_residential_kv' }
-          }
-        }
-      }
-      return null
+      return { result: null, error: lastError }
     }
 
     if (platform === 'tiktok') {
@@ -1058,35 +1087,44 @@ const tryApifyMediaFallback = async ({ url, platform, baseName, title, allowImag
       const first = rawPosts[0]
       const kvVideoUrl = first?.mediaUrls?.[0] || first?.videoMeta?.downloadAddr || ''
       if (kvVideoUrl && isDirectBinaryCandidateUrl(kvVideoUrl, url)) {
-        const downloaded = await tryDirectVideoDownload({ directUrl: kvVideoUrl, platform, baseName })
+        const downloaded = await tryDirectVideoDownload({
+          directUrl: kvVideoUrl,
+          platform,
+          baseName,
+          clipStartSec,
+          clipEndSec
+        })
         if (downloaded) {
-          return { ...downloaded, tierUsed: 'apify_kv_video' }
+          return { result: { ...downloaded, tierUsed: 'apify_kv_video' }, error: null }
         }
       }
     }
 
     const { fetchSinglePostByUrl } = require('../services/aggregatorService')
     const item = await fetchSinglePostByUrl(url)
-    if (!item) return null
+    if (!item) return { result: null, error: lastError }
 
     if (item.mediaType === 'video' && item.mediaUrl && isDirectBinaryCandidateUrl(item.mediaUrl, url)) {
       const downloaded = await tryDirectVideoDownload({
         directUrl: item.mediaUrl,
         platform,
-        baseName
+        baseName,
+        clipStartSec,
+        clipEndSec
       })
       if (downloaded) {
-        return { ...downloaded, tierUsed: 'apify_cdn_fallback' }
+        return { result: { ...downloaded, tierUsed: 'apify_cdn_fallback' }, error: null }
       }
     }
 
     if ((item.mediaType === 'image' || item.mediaType === 'carousel') && allowImageFallback) {
-      return await downloadImageAsset({
+      const img = await downloadImageAsset({
         imageUrl: item.mediaUrl || item.thumbnailUrl,
         fallbackUrl: item.thumbnailUrl,
         platform,
         title
       })
+      return { result: img, error: null }
     }
 
     if (item.mediaType === 'article' || item.mediaType === 'image' || item.mediaType === 'carousel') {
@@ -1099,9 +1137,11 @@ const tryApifyMediaFallback = async ({ url, platform, baseName, title, allowImag
     }
   } catch (err) {
     if (err.isDefinitiveNonVideo) throw err
+    lastError = err
+    console.warn(`[mediaDownloader] Apify fallback failed (${platform}): ${err.message}`)
   }
 
-  return null
+  return { result: null, error: lastError }
 }
 
 const downloadClip = async ({
@@ -1117,7 +1157,7 @@ const downloadClip = async ({
 }) => {
   const normalizedType = String(mediaType || '').toLowerCase()
   const platform = detectMediaPlatform(url || directMediaUrl || thumbnailUrl)
-  const allowApifyMediaFallback = String(process.env.ALLOW_APIFY_MEDIA_DOWNLOAD || '').trim().toLowerCase() === 'true'
+  const allowApifyMediaFallback = isApifyMediaFallbackEnabled()
 
   if (preferImage || normalizedType === 'image' || normalizedType === 'carousel') {
     const primaryImg = isDirectBinaryCandidateUrl(directMediaUrl, url) ? directMediaUrl : thumbnailUrl
@@ -1130,7 +1170,7 @@ const downloadClip = async ({
       })
     }
     if (isAllowedMediaUrl(url) && allowApifyMediaFallback && isApifyConfigured()) {
-      const apifyImg = await tryApifyMediaFallback({
+      const { result: apifyImg } = await tryApifyMediaFallback({
         url,
         platform,
         baseName: `${Date.now()}-${sanitizeBaseName(title)}`,
@@ -1223,22 +1263,35 @@ const downloadClip = async ({
     }
   }
 
-  // Tier 3: Apify video download fallback is DISABLED by default to avoid expensive Apify actor runs
-  // (users use Option B Local Companion Server `local-clipper.js` on 127.0.0.1:4789 instead).
+  // Tier 3: Apify media download fallback when yt-dlp is blocked on cloud datacenter IPs
+  // (enabled automatically when APIFY_API_TOKEN is set unless ALLOW_APIFY_MEDIA_DOWNLOAD=false).
+  let apifyErr = null
   if (allowApifyMediaFallback) {
-    const apifyFallback = await tryApifyMediaFallback({
+    const { result: apifyFallback, error: fallbackError } = await tryApifyMediaFallback({
       url,
       platform,
       baseName,
       title,
-      allowImageFallback
+      allowImageFallback,
+      clipStartSec: section.clipStartSec,
+      clipEndSec: section.clipEndSec
     })
     if (apifyFallback) {
-      return { ...apifyFallback, clipStartSec: section.clipStartSec, clipEndSec: section.clipEndSec, sectionKey: section.sectionKey }
+      return {
+        ...apifyFallback,
+        clipStartSec: section.clipStartSec,
+        clipEndSec: section.clipEndSec,
+        sectionKey: section.sectionKey
+      }
     }
+    apifyErr = fallbackError
   }
 
-  const friendlyMessage = formatDownloadError(ytDlpErr, platform)
+  const primaryErrToFormat =
+    apifyErr && /quota|auth|timed out|apify/i.test(String(apifyErr?.message || ''))
+      ? apifyErr
+      : ytDlpErr
+  const friendlyMessage = formatDownloadError(primaryErrToFormat, platform)
   const finalErr = new Error(friendlyMessage)
   finalErr.statusCode = isNoVideoInPostError(ytDlpErr?.stderr || ytDlpErr?.message) ? 422 : 502
   throw finalErr

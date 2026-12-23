@@ -85,7 +85,7 @@ app.get('/api/health', (req, res) => {
   const llm = resolveProvider()
   const mediaTools = getMediaToolsStatus()
   const appEnvKeys = Object.keys(process.env)
-    .filter(k => /^(APIFY|GEMINI|GOOGLE|HF|MONGO|OPENAI|RSSHUB|TWITTER|YTDLP|AUTO_LOGIN)/i.test(k.trim()))
+    .filter(k => /^(ALLOW_APIFY|APIFY|GEMINI|GOOGLE|HF|MONGO|OPENAI|RSSHUB|TWITTER|YTDLP|AUTO_LOGIN)/i.test(k.trim()))
     .sort()
     .map(k => ({ key: k, hasValue: Boolean(String(process.env[k] || '').trim()) }))
 
@@ -104,6 +104,7 @@ app.get('/api/health', (req, res) => {
     appEnvKeys,
     integrations: {
       apifyConfigured: isApifyConfigured(),
+      apifyMediaFallbackEnabled: mediaTools.apifyMediaFallbackEnabled,
       llmConfigured: Boolean(llm.provider && llm.apiKey),
       llmProvider: llm.provider || null,
       googleConfigured: Boolean((process.env.GOOGLE_CLIENT_ID || '').trim()),
