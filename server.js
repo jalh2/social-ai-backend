@@ -19,6 +19,7 @@ const clipRoutes = require('./routes/clipRoutes')
 const thumbnailRoutes = require('./routes/thumbnailRoutes')
 const creatorKitRoutes = require('./routes/creatorKitRoutes')
 const usageRoutes = require('./routes/usageRoutes')
+const adminRoutes = require('./routes/adminRoutes')
 const { autoLoginAdmin, attachTokenUser } = require('./middleware/auth')
 const { notFound, errorHandler } = require('./middleware/errorMiddleware')
 const { isApifyConfigured } = require('./utils/apifyClient')
@@ -33,7 +34,7 @@ const corsOptions = {
   origin: (origin, callback) => callback(null, origin || true),
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin', 'Range'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin', 'Range', 'X-Admin-Secret'],
   exposedHeaders: ['Set-Cookie', 'Content-Disposition', 'Content-Range', 'Accept-Ranges', 'Content-Length'],
   optionsSuccessStatus: 200
 }
@@ -124,6 +125,7 @@ app.use('/api/clips', clipRoutes)
 app.use('/api/thumbnails', thumbnailRoutes)
 app.use('/api/creator-kit', creatorKitRoutes)
 app.use('/api/usage', usageRoutes)
+app.use('/api/admin', adminRoutes)
 
 app.use(notFound)
 app.use(errorHandler)

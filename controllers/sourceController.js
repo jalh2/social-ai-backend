@@ -17,18 +17,18 @@ const {
 const { upsertVerifiedAccount } = require('../services/verifiedAccountService')
 
 const PROVENANCE_LABELS = {
-  wikidata: 'Wikipedia/Wikidata',
+  wikidata: 'Public Directory',
   website: 'Official Website',
   youtube_links: 'YouTube Channel Links',
   link_in_bio: 'Link-in-Bio',
-  apify_search: 'Apify Profile Search',
-  apify_crawl: 'Apify Feed Crawl',
+  apify_search: 'Social Profile Search',
+  apify_crawl: 'Live Feed Check',
   live_probe: 'Live Platform Check',
   registry: 'Verified Registry',
   manual: 'Manual'
 }
 
-const formatResolutionSummary = ({ handles = {}, handleStatus = {}, handleProvenance = {}, wikidataId = '' }) => {
+const formatResolutionSummary = ({ handles = {}, handleStatus = {}, handleProvenance = {} }) => {
   const verifiedPlats = ['x', 'instagram', 'tiktok', 'youtube', 'facebook'].filter(
     p => handleStatus[p] === 'verified' && Boolean(handles[p])
   )
@@ -40,11 +40,7 @@ const formatResolutionSummary = ({ handles = {}, handleStatus = {}, handleProven
   for (const p of [...verifiedPlats, 'domain']) {
     const prov = handleProvenance[p]
     if (prov && PROVENANCE_LABELS[prov]) {
-      provSet.add(
-        prov === 'wikidata' && wikidataId
-          ? `Wikipedia/Wikidata (${wikidataId})`
-          : PROVENANCE_LABELS[prov]
-      )
+      provSet.add(PROVENANCE_LABELS[prov])
     }
   }
 

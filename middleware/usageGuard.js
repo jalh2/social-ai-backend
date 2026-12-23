@@ -87,6 +87,19 @@ const getUserEntitlements = async (userDoc) => {
     }
   }
 
+  const enrichedUsage = {
+    ...usage,
+    socialCrawls: Number(usage.apifyCrawls || 0)
+  }
+  const enrichedLimits = {
+    ...plan.limits,
+    socialCrawls: plan.limits.apifyCrawls
+  }
+  const enrichedRemaining = {
+    ...remaining,
+    socialCrawls: remaining.apifyCrawls
+  }
+
   return {
     enforcementEnabled: USAGE_LIMITS_ENFORCED,
     billingEnabled: false,
@@ -94,9 +107,9 @@ const getUserEntitlements = async (userDoc) => {
     plan,
     availablePlans: typeof getAllPlans === 'function' ? getAllPlans() : [],
     subscription,
-    usage,
-    limits: plan.limits,
-    remaining
+    usage: enrichedUsage,
+    limits: enrichedLimits,
+    remaining: enrichedRemaining
   }
 }
 

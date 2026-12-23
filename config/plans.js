@@ -45,7 +45,7 @@ const PLANS = {
     },
     features: [
       'Up to 10 custom Niche Profiles',
-      'High-volume Apify outlier tracking',
+      'High-volume social outlier tracking',
       'Unlimited Creator Face Kit presets',
       'Priority AI script & thumbnail generation'
     ]
@@ -66,7 +66,7 @@ const PLANS = {
     },
     features: [
       'Unlimited Niche Profiles & tracked sources',
-      'Maximum Apify outlier discovery throughput',
+      'Maximum social outlier discovery throughput',
       'Bulk script variations & style briefs',
       'Dedicated team billing & priority support'
     ]

@@ -916,6 +916,7 @@ const getSuggestedHeadlines = async ({
       sourcesChecked: 0,
       socialStatus: {
         apifyConfigured: isApifyConfigured(),
+        socialConfigured: isApifyConfigured(),
         quotaExceeded: false,
         shouldRefreshLive: false,
         fromCache: true,
@@ -938,6 +939,7 @@ const getSuggestedHeadlines = async ({
       sourcesChecked: 0,
       socialStatus: {
         apifyConfigured: isApifyConfigured(),
+        socialConfigured: isApifyConfigured(),
         quotaExceeded: false,
         shouldRefreshLive: false,
         fromCache: true,
@@ -1023,6 +1025,7 @@ const getSuggestedHeadlines = async ({
     sourcesChecked: newsPool.sourcesChecked + socialPool.sourcesChecked,
     socialStatus: {
       apifyConfigured: socialPool.apifyConfigured,
+      socialConfigured: Boolean(socialPool.apifyConfigured),
       quotaExceeded: Boolean(socialPool.quotaExceeded),
       shouldRefreshLive: Boolean(socialPool.shouldRefreshLive),
       fromCache: socialPool.fromCache,

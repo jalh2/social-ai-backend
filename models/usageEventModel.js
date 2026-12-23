@@ -1,6 +1,12 @@
 const mongoose = require('mongoose')
 
 const usageEventSchema = new mongoose.Schema({
+  userId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null,
+    index: true
+  },
   category: {
     type: String,
     enum: ['llm', 'vision', 'image_gen', 'apify'],
