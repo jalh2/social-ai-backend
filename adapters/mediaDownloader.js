@@ -678,8 +678,13 @@ const formatDownloadError = (err, platform = '') => {
   if (isNoVideoInPostError(lower)) {
     return 'This post does not contain a video clip (it appears to be a text or static image post).'
   }
-  if (lower.includes('sign in to confirm') || lower.includes('confirm you’re not a bot') || lower.includes("confirm you're not a bot")) {
-    return 'YouTube bot-check blocked this cloud datacenter IP. Add YTDLP_COOKIES_BASE64 (or YTDLP_PROXY) in Render Environment Variables to download restricted YouTube videos on cloud IPs.'
+  if (
+    lower.includes('sign in to confirm') ||
+    lower.includes('confirm you’re not a bot') ||
+    lower.includes("confirm you're not a bot") ||
+    lower.includes('no player url available')
+  ) {
+    return 'YouTube blocked this cloud server IP with a bot check. Click "Attach File" on the card to upload an MP4 directly, or set YTDLP_COOKIES_BASE64 / YTDLP_PROXY in Render Environment Variables.'
   }
   if (lower.includes('login required') || lower.includes('rate-limit reached') || lower.includes('requested content is not available')) {
     return `${platform ? platform.toUpperCase() : 'Platform'} requires authentication for this URL. Configure APIFY_API_TOKEN or YTDLP_COOKIES_BASE64 in backend/.env.`
@@ -699,14 +704,20 @@ const formatDownloadError = (err, platform = '') => {
 let jsRuntimesFlagSupported = true
 
 /**
- * Tier 2: Hardened yt-dlp execution with native YouTube client selection,
- * multi-client datacenter retry, and H.264/AAC MP4 preference.
+ * Tier 2: Hardened yt-dlp execution with JS-less `ios_producer` YouTube extraction
+ * (bypasses datacenter webpage bot walls & missing `PLAYER_JS_URL`), multi-pass retry,
+ * and Full-HD vertical (1080x1920) + horizontal (1920x1080) H.264/AAC MP4 preference.
  */
 const runYtDlpDownload = async ({ url, baseName, platform }) => {
   const outputTemplate = path.join(CLIPS_DIR, `${baseName}.%(ext)s`)
   const expectedMp4 = path.join(CLIPS_DIR, `${baseName}.mp4`)
+  const cookiesFile = resolveCookiesFilePath()
 
-  const buildArgs = ({ includeJsRuntime = true, youtubeFallbackClients = false } = {}) => {
+  const buildArgs = ({
+    includeJsRuntime = true,
+    youtubeExtractorArgs = '',
+    includeCookies = true
+  } = {}) => {
     const args = [
       url,
       '--no-playlist',
@@ -714,7 +725,7 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
       '--socket-timeout', '25',
       '--retries', '2',
       '--fragment-retries', '2',
-      '-f', 'bv*[height<=1080][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*+ba/b',
+      '-f', 'bv*[width<=1920][height<=1920][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[width<=1920][height<=1920][ext=mp4]+ba[ext=m4a]/b[width<=1920][height<=1920][ext=mp4]/bv*+ba/b',
       '--merge-output-format', 'mp4',
       '-o', outputTemplate
     ]
@@ -726,8 +737,8 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
       if (referer) {
         args.push('--add-header', `Referer:${referer}`)
       }
-    } else if (youtubeFallbackClients) {
-      args.push('--extractor-args', 'youtube:player_client=tv_simply,mweb,android_vr,web_embedded')
+    } else if (youtubeExtractorArgs) {
+      args.push('--extractor-args', youtubeExtractorArgs)
     }
 
     if (includeJsRuntime) {
@@ -743,8 +754,7 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
       args.push('--proxy', String(process.env.YTDLP_PROXY).trim())
     }
 
-    const cookiesFile = resolveCookiesFilePath()
-    if (cookiesFile) {
+    if (includeCookies && cookiesFile) {
       args.push('--cookies', cookiesFile)
     }
 
@@ -758,22 +768,66 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
     env: buildExecEnv()
   }
 
-  const invoke = (argOpts) =>
-    execFileAsync(runner.cmd, [...runner.prefixArgs, ...buildArgs(argOpts)], execOpts)
-
-  try {
-    await invoke({ includeJsRuntime: jsRuntimesFlagSupported, youtubeFallbackClients: false })
-  } catch (err) {
-    const stderr = String(err?.stderr || err?.message || '')
-    if (jsRuntimesFlagSupported && stderr.includes('no such option: --js-runtimes')) {
-      jsRuntimesFlagSupported = false
-      await invoke({ includeJsRuntime: false, youtubeFallbackClients: false })
-    } else if (platform === 'youtube' && !isNoVideoInPostError(stderr)) {
-      // Retry YouTube once with alternate TV/mobile/VR Innertube clients (often bypasses SSAP & cloud IP blocks)
-      await invoke({ includeJsRuntime: jsRuntimesFlagSupported, youtubeFallbackClients: true })
-    } else {
+  const invoke = async (argOpts) => {
+    try {
+      return await execFileAsync(
+        runner.cmd,
+        [...runner.prefixArgs, ...buildArgs({ ...argOpts, includeJsRuntime: jsRuntimesFlagSupported })],
+        execOpts
+      )
+    } catch (err) {
+      const stderr = String(err?.stderr || err?.message || '')
+      if (jsRuntimesFlagSupported && stderr.includes('no such option: --js-runtimes')) {
+        jsRuntimesFlagSupported = false
+        return execFileAsync(
+          runner.cmd,
+          [...runner.prefixArgs, ...buildArgs({ ...argOpts, includeJsRuntime: false })],
+          execOpts
+        )
+      }
       throw err
     }
+  }
+
+  if (platform === 'youtube') {
+    // Notice: Never use `tv_simply`, `tv`, or `tv_downgraded` without a verified webpage PLAYER_JS_URL,
+    // because their `FORCE_STS_SUFFIX` throws `ExtractorError('No player URL available')` on cloud IPs!
+    // `ios_producer` requires NO webpage, NO PLAYER_JS_URL, NO visitorData, and NO PO Token, and yields H.264+AAC MP4.
+    const passes = cookiesFile
+      ? [
+          { youtubeExtractorArgs: '', includeCookies: true },
+          { youtubeExtractorArgs: 'youtube:player_client=ios_producer;player_skip=webpage,configs,js', includeCookies: false },
+          { youtubeExtractorArgs: 'youtube:player_client=ios_producer,mweb,tv_samsung;player_skip=webpage', includeCookies: true }
+        ]
+      : [
+          { youtubeExtractorArgs: 'youtube:player_client=ios_producer;player_skip=webpage,configs,js', includeCookies: false },
+          { youtubeExtractorArgs: 'youtube:player_client=ios_producer,mweb,tv_samsung;player_skip=webpage', includeCookies: false },
+          { youtubeExtractorArgs: '', includeCookies: false }
+        ]
+
+    const errors = []
+    let succeeded = false
+    for (const passOpts of passes) {
+      try {
+        await invoke(passOpts)
+        succeeded = true
+        break
+      } catch (err) {
+        errors.push(err)
+        const stderr = String(err?.stderr || err?.message || '')
+        if (isNoVideoInPostError(stderr) || /private video|video unavailable|does not exist/i.test(stderr)) {
+          break
+        }
+      }
+    }
+
+    if (!succeeded) {
+      // Prefer surfacing an explicit bot-check / private / unavailable message over generic fallback errors
+      const botCheckErr = errors.find(e => /sign in to confirm|not a bot/i.test(String(e?.stderr || e?.message || '')))
+      throw botCheckErr || errors[0]
+    }
+  } else {
+    await invoke({ youtubeExtractorArgs: '', includeCookies: true })
   }
 
   let finalFile = expectedMp4

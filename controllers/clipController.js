@@ -344,6 +344,68 @@ const serveClipFile = async (req, res) => {
   return res.sendFile(filePath)
 }
 
+const uploadClipFile = async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ message: 'Please select an MP4, WebM, MOV, or image file to upload.' })
+  }
+
+  const fileName = path.basename(req.file.filename)
+  const mimeType = String(req.file.mimetype || 'video/mp4').toLowerCase()
+  const isImage = mimeType.startsWith('image/')
+  const localUrl = `/uploads/clips/${encodeURIComponent(fileName)}`
+  const fileSizeBytes = Number(req.file.size || 0)
+
+  // Case A: Attaching a local file to an existing (failed) clip record (`POST /api/clips/:id/upload`)
+  if (req.params.id) {
+    const existing = await DownloadedClip.findById(req.params.id)
+    if (!existing) {
+      deleteLocalClipFile(fileName)
+      return res.status(404).json({ message: 'Clip record not found.' })
+    }
+    if (existing.fileName && existing.fileName !== fileName) {
+      deleteLocalClipFile(existing.fileName)
+    }
+    existing.fileName = fileName
+    existing.localUrl = localUrl
+    existing.fileSizeBytes = fileSizeBytes
+    existing.assetKind = isImage ? 'image' : 'video'
+    existing.mimeType = mimeType
+    existing.status = 'ready'
+    existing.error = ''
+    if (req.body?.title && String(req.body.title).trim()) {
+      existing.title = String(req.body.title).trim().slice(0, 180)
+    }
+    await existing.save()
+    return res.json(existing)
+  }
+
+  // Case B: Uploading a brand-new standalone clip (`POST /api/clips/upload`)
+  const rawTitle = String(req.body?.title || req.file.originalname || 'Uploaded clip')
+    .replace(/\.[a-z0-9]{2,5}$/i, '')
+    .trim()
+    .slice(0, 180)
+  const rawSourceUrl = String(req.body?.sourceUrl || '').trim() || localUrl
+
+  const created = await DownloadedClip.create({
+    storyId: req.body?.storyId || undefined,
+    userId: req.session.user.id,
+    sourceUid: String(req.body?.sourceUid || '').trim(),
+    sourceUrl: rawSourceUrl,
+    normalizedUrl: rawSourceUrl.startsWith('http') ? normalizeMediaSourceUrl(rawSourceUrl) : '',
+    platform: rawSourceUrl.startsWith('http') ? detectMediaPlatform(rawSourceUrl) : 'video',
+    assetKind: isImage ? 'image' : 'video',
+    mimeType,
+    title: rawTitle || 'Uploaded clip',
+    fileName,
+    localUrl,
+    fileSizeBytes,
+    status: 'ready',
+    error: ''
+  })
+
+  return res.status(201).json(created)
+}
+
 const deleteClip = async (req, res) => {
   const clip = await DownloadedClip.findByIdAndDelete(req.params.id)
   if (!clip) return res.status(404).json({ message: 'Clip not found.' })
@@ -355,6 +417,7 @@ module.exports = {
   hasLocalClipFile,
   requestDownload,
   retryDownload,
+  uploadClipFile,
   listClips,
   serveClipFile,
   deleteClip
