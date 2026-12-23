@@ -245,15 +245,19 @@ const runActorSync = async (actorId, input = {}, options = {}) => {
     throw createApifyError('Apify actorId is required', 'APIFY_INVALID_ACTOR', 0)
   }
 
-  const timeoutSecs = Math.min(42, Math.max(10, Number(options.timeoutSecs) || 35))
-  const timeoutMs = Number(options.timeoutMs) || (timeoutSecs + 8) * 1000
+  const maxAllowedWaitSecs = Number(options.actorTimeoutSecs) > 0 ? 95 : 42
+  const timeoutSecs = Math.min(maxAllowedWaitSecs, Math.max(10, Number(options.timeoutSecs) || 35))
+  const actorTimeoutSecs = Math.max(timeoutSecs, Number(options.actorTimeoutSecs) || timeoutSecs)
+  const initialWaitSecs = Math.min(60, timeoutSecs)
+  const remainingWaitSecs = Math.max(4, timeoutSecs - initialWaitSecs)
+  const timeoutMs = Number(options.timeoutMs) || (timeoutSecs + 10) * 1000
   const maxItems = Number(options.maxItems) || 0
   const envMaxRunUsd = Number(process.env.APIFY_MAX_RUN_USD) || 0
   const maxTotalChargeUsd = Number(options.maxTotalChargeUsd) || envMaxRunUsd || 0
 
   const params = new URLSearchParams({
-    timeout: String(timeoutSecs),
-    waitForFinish: String(Math.min(60, timeoutSecs))
+    timeout: String(actorTimeoutSecs),
+    waitForFinish: String(initialWaitSecs)
   })
   if (options.memoryMbytes) {
     params.set('memory', String(options.memoryMbytes))
@@ -290,9 +294,9 @@ const runActorSync = async (actorId, input = {}, options = {}) => {
       throw createApifyError(`Apify actor ${actorId} did not return a valid run ID`, 'APIFY_HTTP_ERROR', 502)
     }
 
-    // If container is still transitioning out of RUNNING/TIMING-OUT, wait briefly then abort if needed
+    // If container is still transitioning out of RUNNING/TIMING-OUT, wait up to remainingWaitSecs then abort if needed
     if (run.status === 'RUNNING' || run.status === 'READY' || run.status === 'TIMING-OUT') {
-      const settled = await fetchRunDetails(token, run.id, 4)
+      const settled = await fetchRunDetails(token, run.id, remainingWaitSecs)
       if (settled) run = settled
       if (run.status === 'RUNNING' || run.status === 'READY') {
         const aborted = await abortRunSafe(token, run.id)

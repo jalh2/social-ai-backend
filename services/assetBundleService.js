@@ -180,11 +180,13 @@ const prepareScriptAssetsFolder = async ({ script, userId }) => {
   // 3. Download (or reuse already downloaded) assets with bounded concurrency (3 parallel workers)
   const downloadedResults = await mapWithConcurrency(downloadQueue, 3, async (job) => {
     try {
+      const expectedAssetKind = job.preferImage ? 'image' : 'video'
       let existing = await DownloadedClip.findOne({
         $or: [
           ...(job.normalizedUrl ? [{ normalizedUrl: job.normalizedUrl }] : []),
           { sourceUrl: job.sourceUrl }
         ],
+        assetKind: expectedAssetKind,
         status: 'ready'
       }).sort({ updatedAt: -1 })
 
@@ -198,7 +200,7 @@ const prepareScriptAssetsFolder = async ({ script, userId }) => {
           thumbnailUrl: job.thumbnailUrl,
           mediaType: job.mediaType,
           preferImage: job.preferImage,
-          allowImageFallback: true
+          allowImageFallback: Boolean(job.preferImage)
         })
 
         if (existing) {

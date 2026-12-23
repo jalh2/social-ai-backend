@@ -853,13 +853,65 @@ const runYtDlpDownload = async ({ url, baseName, platform }) => {
 }
 
 /**
- * Tier 3: Apify single-post resolution fallback when yt-dlp is blocked on IG/TikTok/X/FB.
+ * Tier 3: Apify single-post media resolution fallback when yt-dlp is blocked on cloud IPs
+ * (including YouTube cloud datacenter IP blocks on Render, plus IG/TikTok/X/FB).
  */
 const tryApifyMediaFallback = async ({ url, platform, baseName, title, allowImageFallback }) => {
   if (!isApifyConfigured()) return null
-  if (!['instagram', 'tiktok', 'x', 'facebook'].includes(platform)) return null
+  if (!['youtube', 'instagram', 'tiktok', 'x', 'facebook'].includes(platform)) return null
 
   try {
+    if (platform === 'youtube') {
+      const ytDlActor = process.env.APIFY_YOUTUBE_DOWNLOADER_ACTOR || 'marielise.dev/youtube-video-downloader'
+      const cookiesPath = resolveCookiesFilePath()
+      const youtubeCookies = cookiesPath && fs.existsSync(cookiesPath)
+        ? fs.readFileSync(cookiesPath, 'utf8')
+        : ''
+
+      const baseInput = {
+        urls: [{ url }],
+        quality: '720',
+        format: 'default',
+        residentialProxyMode: 'disabled'
+      }
+      if (youtubeCookies) baseInput.youtubeCookies = youtubeCookies
+      if (process.env.YTDLP_PROXY && String(process.env.YTDLP_PROXY).trim()) {
+        baseInput.customProxyUrl = String(process.env.YTDLP_PROXY).trim()
+      }
+
+      const rawItems = await runActorSync(
+        ytDlActor,
+        baseInput,
+        { actorTimeoutSecs: 300, timeoutSecs: 75, maxItems: 1 }
+      )
+      const first = rawItems[0]
+      const kvVideoUrl = first?.downloadUrl || first?.videoUrl || first?.url || ''
+      if (first?.status === 'success' && kvVideoUrl && isDirectBinaryCandidateUrl(kvVideoUrl, url)) {
+        const downloaded = await tryDirectVideoDownload({ directUrl: kvVideoUrl, platform, baseName })
+        if (downloaded) {
+          return { ...downloaded, tierUsed: 'apify_youtube_kv' }
+        }
+      }
+
+      // If standard Apify path was also bot-blocked on a specific video, retry once at 480p with residential fallback capped at $0.35
+      if (first?.status === 'failed' && /bot|block|sign in|403|player response/i.test(String(first?.error || ''))) {
+        const resItems = await runActorSync(
+          ytDlActor,
+          { ...baseInput, quality: '480', residentialProxyMode: 'fallback' },
+          { actorTimeoutSecs: 300, timeoutSecs: 85, maxItems: 1, maxTotalChargeUsd: 0.35 }
+        )
+        const rFirst = resItems[0]
+        const rVideoUrl = rFirst?.downloadUrl || rFirst?.videoUrl || ''
+        if (rFirst?.status === 'success' && rVideoUrl && isDirectBinaryCandidateUrl(rVideoUrl, url)) {
+          const downloaded = await tryDirectVideoDownload({ directUrl: rVideoUrl, platform, baseName })
+          if (downloaded) {
+            return { ...downloaded, tierUsed: 'apify_youtube_residential_kv' }
+          }
+        }
+      }
+      return null
+    }
+
     if (platform === 'tiktok') {
       const actorId = getActorId('tiktok')
       const rawPosts = await runActorSync(

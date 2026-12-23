@@ -150,6 +150,7 @@ const requestDownload = async (req, res) => {
   const cleanUrl = String(sourceUrl).trim()
   const normalizedUrl = normalizeMediaSourceUrl(cleanUrl)
   const isImageRequest = Boolean(preferImage) || ['image', 'carousel'].includes(String(rawMediaType || '').toLowerCase())
+  const targetAssetKind = isImageRequest ? 'image' : 'video'
 
   if (!isAllowedMediaUrl(cleanUrl) && !(isImageRequest && isSafePublicImageUrl(cleanUrl))) {
     return res.status(400).json({
@@ -157,23 +158,32 @@ const requestDownload = async (req, res) => {
     })
   }
 
-  // Return existing ready clip ONLY if the file still physically exists on disk
-  const existing = await DownloadedClip.findOne({
-    $or: [
-      ...(normalizedUrl ? [{ normalizedUrl }] : []),
-      { sourceUrl: cleanUrl }
-    ],
+  const urlMatchClause = [
+    ...(normalizedUrl ? [{ normalizedUrl }] : []),
+    { sourceUrl: cleanUrl }
+  ]
+
+  // Return existing ready clip ONLY if it matches the requested assetKind (video vs image) AND file exists on disk
+  const existingReady = await DownloadedClip.findOne({
+    $or: urlMatchClause,
+    assetKind: targetAssetKind,
     status: 'ready'
   }).sort({ updatedAt: -1 })
 
-  if (existing && hasLocalClipFile(existing)) {
-    return res.json(existing)
+  if (existingReady && hasLocalClipFile(existingReady)) {
+    return res.json(existingReady)
   }
 
+  // Reuse an existing failed/stale record of the SAME assetKind so Clips Library stays clean without duplicates
+  const existingSameKind = existingReady || await DownloadedClip.findOne({
+    $or: urlMatchClause,
+    assetKind: targetAssetKind
+  }).sort({ updatedAt: -1 })
+
   // Enrich missing directMediaUrl / thumbnailUrl / mediaType from StoryProject if available
-  let directMediaUrl = String(rawDirectMediaUrl || existing?.directMediaUrl || '').trim()
-  let thumbnailUrl = String(rawThumbnailUrl || existing?.thumbnailUrl || '').trim()
-  let mediaType = String(rawMediaType || existing?.mediaType || '').trim()
+  let directMediaUrl = String(rawDirectMediaUrl || existingSameKind?.directMediaUrl || '').trim()
+  let thumbnailUrl = String(rawThumbnailUrl || existingSameKind?.thumbnailUrl || '').trim()
+  let mediaType = String(rawMediaType || existingSameKind?.mediaType || '').trim()
 
   if ((!directMediaUrl || !mediaType) && storyId) {
     const storyItem = await enrichFromStoryItem({ storyId, sourceUid, normalizedUrl })
@@ -185,7 +195,7 @@ const requestDownload = async (req, res) => {
   }
 
   const outcome = await executeClipDownload({
-    existingDoc: existing || null,
+    existingDoc: existingSameKind || null,
     storyId,
     userId: req.session.user.id,
     sourceUid,
@@ -194,9 +204,9 @@ const requestDownload = async (req, res) => {
     directMediaUrl,
     thumbnailUrl,
     mediaType,
-    preferImage: Boolean(preferImage),
-    allowImageFallback: Boolean(allowImageFallback),
-    title: title || existing?.title || cleanUrl
+    preferImage: isImageRequest,
+    allowImageFallback: isImageRequest ? true : Boolean(allowImageFallback),
+    title: title || existingSameKind?.title || cleanUrl
   })
 
   if (!outcome.ok) {
@@ -206,7 +216,7 @@ const requestDownload = async (req, res) => {
     })
   }
 
-  return res.status(existing ? 200 : 201).json(outcome.clip)
+  return res.status(existingSameKind ? 200 : 201).json(outcome.clip)
 }
 
 const retryDownload = async (req, res) => {
@@ -246,7 +256,7 @@ const retryDownload = async (req, res) => {
     thumbnailUrl,
     mediaType,
     preferImage: clip.assetKind === 'image',
-    allowImageFallback: true,
+    allowImageFallback: clip.assetKind === 'image',
     title: clip.title || cleanUrl
   })
 
@@ -316,7 +326,7 @@ const serveClipFile = async (req, res) => {
       thumbnailUrl: clip.thumbnailUrl || '',
       mediaType: clip.mediaType || '',
       preferImage: clip.assetKind === 'image',
-      allowImageFallback: true,
+      allowImageFallback: clip.assetKind === 'image',
       title: clip.title || cleanUrl
     })
 
