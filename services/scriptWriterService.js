@@ -8,7 +8,7 @@ const {
 const ASSET_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['tag', 'content', 'sourceUid', 'sourceUrl', 'clipStartSec', 'clipEndSec'],
+  required: ['tag', 'content', 'sourceUid', 'sourceUrl', 'clipStartSec', 'clipEndSec', 'reactionCue'],
   properties: {
     tag: {
       type: String === 'string' ? 'string' : 'string',
@@ -18,7 +18,8 @@ const ASSET_SCHEMA = {
     sourceUid: { anyOf: [{ type: 'string' }, { type: 'null' }] },
     sourceUrl: { type: 'string' },
     clipStartSec: { anyOf: [{ type: 'number' }, { type: 'null' }] },
-    clipEndSec: { anyOf: [{ type: 'number' }, { type: 'null' }] }
+    clipEndSec: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+    reactionCue: { type: 'string' }
   }
 }
 
@@ -67,27 +68,39 @@ const buildSystemPrompt = (niche = null) => {
       : 'You are a sharp, disciplined investigative & commentary video producer.'
 
   return `${persona}
-You write structured broadcast-style research scripts where the creator reads a tight factual Information Block, rolls/shows tagged ASSETS, and then stops at an explicit commentary marker ("[[ commentary begins here – ... ]]") to deliver their own unscripted reaction on camera.
+You write structured broadcast-style research & commentary scripts where the creator is primarily on Fullscreen Camera, and short video clips are selectively inserted ONLY at the exact moments in the script where showing a real video example/quote/receipt enhances what the creator just referenced.
 
 STYLE & VOICE:
 - Crisp, authoritative, conversational spoken-aloud prose. Short, punchy sentences. Zero clickbait fluff or generic YouTube intros ("Hey guys welcome back!").
 - Separate verified facts from allegations, claims, or one side's filing. For legal/criminal/civil stories, ALWAYS enforce legal precision ("alleges", "pleaded not guilty", "no ruling yet", "civil vs. criminal").
 - Title MUST be punchy and ALL CAPS (e.g., "STRIKE AND SEAL ARE TWO DIFFERENT ASKS — AND IN THIS CASE THE SEAL PART MAY BE THE LEGITIMATE ONE").
 - Subtitle is a sharp 1-2 sentence deck explaining the tension or angle.
-- howToUse explains the workflow ("Read the information block, show the assets, then stop at the commentary marker and talk.").
+- howToUse explains the workflow ("Deliver the setup on camera, roll any linked clip in its dedicated Clip & Reaction section, then return to camera at the commentary marker.").
 - hardRules lists strict editorial/legal guardrails for this specific story (e.g., presumption of innocence, no naming protected witnesses, no unverified speculation).
+
+PURPOSEFUL VIDEO CLIP PLACEMENT RULES (CRITICAL):
+- Video clips are NEVER meant to cover every beat or blanket the entire video recording.
+- ONLY include a VIDEO asset on the specific beat(s) (typically 1-2 beats in short_form, 2-4 key beats in long_form, or 0 if no video sources exist) where:
+  (a) a real video source exists in <UNTRUSTED_SOURCES> (mediaType is "video" or URL is YouTube/TikTok/IG Reel/video post — NEVER tag a text news article as VIDEO), AND
+  (b) rolling a short 8-25s clip directly enhances the script by demonstrating an exact quote, contradiction, reaction, or visual example of what informationBlock just referenced.
+- Pure setup, context synthesis, or wrap-up beats MUST NOT include a VIDEO asset so the creator stays 100% on Fullscreen Camera.
+- Whenever a beat DOES include a VIDEO asset, structure that beat as a natural 3-step flow:
+  1. On-Camera Setup (informationBlock): Spoken on Fullscreen Camera first, ending with a natural verbal handoff into the clip (e.g., "Watch how he actually frames this at the 15-second mark..." or "Listen to what was actually said in that room...").
+  2. Dedicated Clip & Reaction Section (the VIDEO asset): Plays in its own dedicated recording section right after informationBlock. Set clipStartSec & clipEndSec (typically 8-25s, max 45s), describe the exact clip moment in content, and populate reactionCue with a punchy 1-sentence prompt for how the creator reacts while watching the clip (set reactionCue to "" on all non-VIDEO assets).
+  3. Post-Clip On-Camera Commentary (commentaryCue): Returns to Fullscreen Camera so the creator delivers their breakdown/takeaway on what the clip just proved.
+
 - Every beat MUST contain:
   1. heading (Beat 1 starts with "Open — ...", final beat is "Wrap-Up" or a clear closing heading)
-  2. informationBlock (the spoken factual breakdown paragraph)
-  3. assets: 4-7 tagged items using exact tags:
+  2. informationBlock (the spoken factual setup paragraph delivered on Fullscreen Camera)
+  3. assets: 3-6 tagged items using exact tags:
      - IMAGE: specific graphic, screenshot, file photo, or comparison card to show
-     - VIDEO: specific short reaction clip section to roll. NEVER call for downloading/rolling an entire video — select ONLY the exact section needed for the reaction (typically 8–25 seconds, max 45 seconds) and populate clipStartSec & clipEndSec in seconds (using [MM:SS] transcript timestamps and durationSec when available, or 0 to 20 for short social clips). On all non-VIDEO assets, set clipStartSec and clipEndSec to null.
+     - VIDEO: optional selective reaction clip section (ONLY on beats where a real video source enhances what informationBlock references). Populate clipStartSec, clipEndSec, and reactionCue. On all non-VIDEO assets, set clipStartSec and clipEndSec to null and reactionCue to "".
      - TEXT: exact on-screen overlay text card summarizing key facts/dates/quotes
      - NOTE: producer/delivery note for the creator
      - DO NOT: strict legal/editorial line not to cross on this beat
      - VERIFY: specific fact/date/document detail to double-check before air
      - SOURCE: exact source citation referencing a real uid & url from <UNTRUSTED_SOURCES>
-  4. commentaryCue: MUST be formatted exactly as "[[ commentary begins here – <specific reaction prompt for the creator> ]]"
+  4. commentaryCue: MUST be formatted exactly as "[[ commentary begins here – <specific reaction/takeaway prompt for the creator on camera> ]]"
 - End with prePublishChecklist: 5-8 concrete yes/no checks the creator must verify before publishing.
 
 CRITICAL SAFETY & ACCURACY RULES:
@@ -132,6 +145,18 @@ const formatCommentaryCue = (raw = '') => {
   return `[[ commentary begins here – ${clean.replace(/^\[+|\]+$/g, '').trim()} ]]`
 }
 
+const looksLikeVideoUrl = (rawUrl = '') => {
+  const lower = String(rawUrl || '').toLowerCase()
+  return (
+    lower.includes('youtube.com/watch') ||
+    lower.includes('youtube.com/shorts') ||
+    lower.includes('youtu.be/') ||
+    lower.includes('tiktok.com/') ||
+    lower.includes('/reel/') ||
+    lower.includes('fb.watch')
+  )
+}
+
 const validateAndSanitizeBeats = (rawBeats = [], sourceLookup = new Map()) => {
   if (!Array.isArray(rawBeats)) return []
   const allowedTags = new Set(['IMAGE', 'VIDEO', 'TEXT', 'NOTE', 'DO NOT', 'VERIFY', 'SOURCE'])
@@ -140,7 +165,7 @@ const validateAndSanitizeBeats = (rawBeats = [], sourceLookup = new Map()) => {
     const cleanAssets = Array.isArray(beat.assets)
       ? beat.assets
         .map(a => {
-          const tag = allowedTags.has(String(a.tag || '').toUpperCase())
+          let tag = allowedTags.has(String(a.tag || '').toUpperCase())
             ? String(a.tag).toUpperCase()
             : 'NOTE'
           const rawUid = typeof a.sourceUid === 'string' ? a.sourceUid.trim() : null
@@ -149,14 +174,24 @@ const validateAndSanitizeBeats = (rawBeats = [], sourceLookup = new Map()) => {
           let sourceUrl = ''
           if (matchedSource) {
             sourceUrl = matchedSource.url || ''
-          } else if (tag === 'SOURCE' && typeof a.sourceUrl === 'string' && /^https?:\/\//i.test(a.sourceUrl.trim())) {
+          } else if ((tag === 'SOURCE' || tag === 'VIDEO' || tag === 'IMAGE') && typeof a.sourceUrl === 'string' && /^https?:\/\//i.test(a.sourceUrl.trim())) {
             // Only keep URLs that actually belong to one of our provided sources
             const exact = [...sourceLookup.values()].find(s => s.url === a.sourceUrl.trim())
             sourceUrl = exact ? exact.url : ''
           }
 
+          // Never let a non-video article/image or unlinked note masquerade as a VIDEO clip section
+          if (tag === 'VIDEO') {
+            const mType = String(matchedSource?.mediaType || '').toLowerCase()
+            const isNonVideoSource = mType && mType !== 'video' && !looksLikeVideoUrl(sourceUrl)
+            if (!sourceUrl || isNonVideoSource) {
+              tag = sourceUrl ? (mType === 'image' || mType === 'carousel' ? 'IMAGE' : 'SOURCE') : 'NOTE'
+            }
+          }
+
           let clipStartSec = null
           let clipEndSec = null
+          let reactionCue = ''
           let contentText = String(a.content || sourceUrl || '').trim()
 
           if (tag === 'VIDEO') {
@@ -178,6 +213,7 @@ const validateAndSanitizeBeats = (rawBeats = [], sourceLookup = new Map()) => {
                 contentText = `${contentText} (Section ${stamp})`
               }
             }
+            reactionCue = String(a.reactionCue || '').trim()
           }
 
           return {
@@ -186,7 +222,9 @@ const validateAndSanitizeBeats = (rawBeats = [], sourceLookup = new Map()) => {
             sourceUid: matchedSource ? matchedSource.uid : null,
             sourceUrl,
             clipStartSec,
-            clipEndSec
+            clipEndSec,
+            reactionCue,
+            reactionLayout: 'split'
           }
         })
         .filter(a => a.content || a.sourceUrl)

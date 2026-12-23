@@ -23,8 +23,13 @@ const viralSceneSchema = new mongoose.Schema({
   sceneNumber: { type: Number, required: true },
   mode: {
     type: String,
-    enum: ['fullscreen_cam', 'asset_pip', 'demo_broll'],
+    enum: ['fullscreen_cam', 'clip_reaction', 'asset_pip', 'demo_broll'],
     default: 'fullscreen_cam'
+  },
+  layoutVariant: {
+    type: String,
+    enum: ['split', 'cam_primary', 'overlay', 'blur_contain'],
+    default: 'split'
   },
   spokenLines: { type: String, default: '' },
   onScreenText: { type: String, default: '' },

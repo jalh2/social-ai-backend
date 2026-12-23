@@ -10,7 +10,13 @@ const assetItemSchema = new mongoose.Schema({
   sourceUid: { type: String, default: null },
   sourceUrl: { type: String, default: '' },
   clipStartSec: { type: Number, default: null },
-  clipEndSec: { type: Number, default: null }
+  clipEndSec: { type: Number, default: null },
+  reactionCue: { type: String, default: '' },
+  reactionLayout: {
+    type: String,
+    enum: ['split', 'cam_primary', 'overlay', 'blur_contain'],
+    default: 'split'
+  }
 }, { _id: false })
 
 const scriptBeatSchema = new mongoose.Schema({

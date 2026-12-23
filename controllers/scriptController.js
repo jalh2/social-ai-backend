@@ -154,7 +154,11 @@ const updateScript = async (req, res) => {
             sourceUid: a.sourceUid || null,
             sourceUrl: String(a.sourceUrl || '').trim(),
             clipStartSec: typeof a.clipStartSec === 'number' && Number.isFinite(a.clipStartSec) ? a.clipStartSec : null,
-            clipEndSec: typeof a.clipEndSec === 'number' && Number.isFinite(a.clipEndSec) ? a.clipEndSec : null
+            clipEndSec: typeof a.clipEndSec === 'number' && Number.isFinite(a.clipEndSec) ? a.clipEndSec : null,
+            reactionCue: String(a.reactionCue || '').trim(),
+            reactionLayout: ['split', 'cam_primary', 'overlay', 'blur_contain'].includes(a.reactionLayout)
+              ? a.reactionLayout
+              : 'split'
           }))
         : [],
       commentaryCue: String(b.commentaryCue || '').trim(),

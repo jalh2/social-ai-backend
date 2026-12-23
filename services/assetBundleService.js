@@ -39,19 +39,37 @@ const buildScriptMarkdown = (script) => {
   ]
 
   ;(script.beats || []).forEach(b => {
+    const videoAssets = (b.assets || []).filter(a => a.tag === 'VIDEO')
+    const otherAssets = (b.assets || []).filter(a => a.tag !== 'VIDEO')
+
     lines.push(`## ${b.beatNumber}. ${b.heading}`)
     lines.push('')
+    lines.push('**[ON-CAMERA SCRIPT SETUP]**')
     lines.push(b.informationBlock || '')
     lines.push('')
-    lines.push('**ASSETS:**')
-    ;(b.assets || []).forEach(a => {
-      if (a.tag === 'SOURCE') {
-        lines.push(`- Source: ${a.sourceUrl || a.content}`)
-      } else {
-        lines.push(`- [${a.tag}] ${a.content}`)
-      }
-    })
-    lines.push('')
+
+    if (videoAssets.length > 0) {
+      videoAssets.forEach((va, vIdx) => {
+        lines.push(`### 🎬 CLIP & REACTION SECTION${videoAssets.length > 1 ? ` #${vIdx + 1}` : ''}`)
+        lines.push(`- **Clip Example:** ${va.content}`)
+        if (va.sourceUrl) lines.push(`- **Clip Source:** ${va.sourceUrl}`)
+        if (va.reactionCue) lines.push(`- **Reaction Cue:** ${va.reactionCue}`)
+        lines.push('')
+      })
+    }
+
+    if (otherAssets.length > 0) {
+      lines.push('**SUPPORTING ASSETS & CITATIONS:**')
+      otherAssets.forEach(a => {
+        if (a.tag === 'SOURCE') {
+          lines.push(`- Source: ${a.sourceUrl || a.content}`)
+        } else {
+          lines.push(`- [${a.tag}] ${a.content}`)
+        }
+      })
+      lines.push('')
+    }
+
     lines.push(`**${b.commentaryCue || ''}**`)
     if (b.creatorCommentary) {
       lines.push(`> Creator Notes: ${b.creatorCommentary}`)
@@ -138,7 +156,18 @@ const prepareScriptAssetsFolder = async ({ script, userId }) => {
       const thumbnailUrl = matchedItem?.thumbnailUrl || ''
       const wantsImage = asset.tag === 'IMAGE' || itemMediaType === 'image' || itemMediaType === 'carousel'
 
-      // Skip pure text/article citations so yt-dlp doesn't fail on text tweets or web links
+      // Only download explicit VIDEO or IMAGE assets — treat SOURCE/NOTE links as citations so we don't download full videos for every citation
+      if (asset.tag !== 'VIDEO' && asset.tag !== 'IMAGE') {
+        if (asset.tag === 'SOURCE') {
+          skippedCitations.push({
+            beatNumber: beat.beatNumber,
+            beatHeading: beat.heading,
+            sourceUrl: effectiveUrl,
+            status: 'citation_only'
+          })
+        }
+        return
+      }
       if (itemMediaType === 'article' && !looksLikeExplicitVideoUrl(effectiveUrl)) {
         if (asset.tag === 'IMAGE' && thumbnailUrl && isSafePublicImageUrl(thumbnailUrl)) {
           // Allow downloading the article's featured image when explicitly tagged [IMAGE]
