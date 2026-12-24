@@ -109,7 +109,7 @@ const normalizeClipSection = ({
  */
 const formatTranscriptSegmentsWithTimestamps = (
   segments = [],
-  { clipStartSec = null, clipEndSec = null, maxChars = 4200 } = {}
+  { clipStartSec = null, clipEndSec = null, maxChars = 12000 } = {}
 ) => {
   if (!Array.isArray(segments) || segments.length === 0) return ''
 
@@ -127,27 +127,46 @@ const formatTranscriptSegmentsWithTimestamps = (
       })
     : segments
 
-  const chunks = []
+  // Build timestamped entries first
+  const entries = []
   let lastMarkerSec = -999
-  let currentLen = 0
-
   for (const seg of filtered) {
     const cleanText = String(seg?.text || '').replace(/\s+/g, ' ').trim()
     if (!cleanText) continue
     const segStart = Math.max(0, Number(seg?.offset) || 0)
-
-    let piece = cleanText
-    if (segStart - lastMarkerSec >= 6 || chunks.length === 0) {
-      piece = `[${formatSecToTimestamp(segStart)}] ${cleanText}`
-      lastMarkerSec = segStart
-    }
-
-    if (currentLen + piece.length + 1 > maxChars) break
-    chunks.push(piece)
-    currentLen += piece.length + 1
+    const needsMarker = segStart - lastMarkerSec >= 8 || entries.length === 0
+    if (needsMarker) lastMarkerSec = segStart
+    entries.push({
+      sec: segStart,
+      text: needsMarker ? `[${formatSecToTimestamp(segStart)}] ${cleanText}` : cleanText
+    })
   }
 
-  return chunks.join(' ').trim()
+  const fullJoined = entries.map(e => e.text).join(' ').trim()
+  if (fullJoined.length <= maxChars) return fullJoined
+
+  // For long videos, sample evenly across the entire timeline so the AI can locate peak
+  // moments anywhere in the video (not just the opening few minutes).
+  const numWindows = 10
+  const perWindowBudget = Math.max(40, Math.floor((maxChars - numWindows * 6) / numWindows))
+  const windowSize = Math.max(1, Math.floor(entries.length / numWindows))
+  const sampledParts = []
+
+  for (let w = 0; w < numWindows; w += 1) {
+    const startIdx = Math.min(entries.length - 1, w * windowSize)
+    let buf = ''
+    for (let i = startIdx; i < entries.length && i < startIdx + windowSize; i += 1) {
+      const piece = entries[i].text
+      const stamped = (buf === '' && !piece.startsWith('['))
+        ? `[${formatSecToTimestamp(entries[i].sec)}] ${piece}`
+        : piece
+      if (buf.length + stamped.length + 1 > perWindowBudget) break
+      buf = buf ? `${buf} ${stamped}` : stamped
+    }
+    if (buf) sampledParts.push(buf)
+  }
+
+  return sampledParts.join(' ... ').slice(0, maxChars).trim()
 }
 
 /**

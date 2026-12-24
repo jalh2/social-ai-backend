@@ -44,7 +44,39 @@ const toGeminiSchema = (schema) => {
   return out
 }
 
-const generateStructuredJson = async ({ systemPrompt, userPrompt, jsonSchema, schemaName = 'script_response', temperature = 0.7 }) => {
+const toCanonicalYouTubeFileUri = (rawUrl = '') => {
+  const str = String(rawUrl || '').trim()
+  if (!str) return ''
+  try {
+    const parsed = new URL(str)
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '')
+    let id = ''
+    if (host === 'youtu.be') {
+      id = parsed.pathname.replace(/^\/+/, '').split('/')[0] || ''
+    } else if (host === 'youtube.com' || host === 'm.youtube.com') {
+      if (parsed.searchParams.get('v')) {
+        id = parsed.searchParams.get('v')
+      } else {
+        const parts = parsed.pathname.split('/').filter(Boolean)
+        if (parts[0] === 'shorts' || parts[0] === 'embed' || parts[0] === 'live') {
+          id = parts[1] || ''
+        }
+      }
+    }
+    return /^[a-zA-Z0-9_-]{11}$/.test(id) ? `https://www.youtube.com/watch?v=${id}` : ''
+  } catch {
+    return ''
+  }
+}
+
+const generateStructuredJson = async ({
+  systemPrompt,
+  userPrompt,
+  jsonSchema,
+  schemaName = 'script_response',
+  temperature = 0.7,
+  mediaParts = []
+}) => {
   const { provider, apiKey, model } = resolveProvider()
 
   if (!provider || !apiKey) {
@@ -55,31 +87,50 @@ const generateStructuredJson = async ({ systemPrompt, userPrompt, jsonSchema, sc
 
   if (provider === 'gemini') {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
-    const body = {
-      systemInstruction: {
-        parts: [{ text: systemPrompt }]
-      },
-      contents: [
-        {
-          role: 'user',
-          parts: [{ text: userPrompt }]
+    const validMediaParts = Array.isArray(mediaParts) ? mediaParts.filter(Boolean) : []
+
+    const callGemini = async (parts, timeoutMs) => {
+      const body = {
+        systemInstruction: {
+          parts: [{ text: systemPrompt }]
+        },
+        contents: [
+          {
+            role: 'user',
+            parts
+          }
+        ],
+        generationConfig: {
+          temperature: Number.isFinite(Number(temperature)) ? Number(temperature) : 0.7,
+          responseMimeType: 'application/json',
+          responseSchema: toGeminiSchema(jsonSchema)
         }
-      ],
-      generationConfig: {
-        temperature: Number.isFinite(Number(temperature)) ? Number(temperature) : 0.7,
-        responseMimeType: 'application/json',
-        responseSchema: toGeminiSchema(jsonSchema)
       }
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs)
+      })
+      const data = await res.json().catch(() => null)
+      return { res, data }
     }
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(45000)
-    })
+    let usedMedia = validMediaParts.length > 0
+    let { res, data } = await callGemini(
+      usedMedia ? [...validMediaParts, { text: userPrompt }] : [{ text: userPrompt }],
+      usedMedia ? 75000 : 45000
+    )
 
-    const data = await res.json().catch(() => null)
+    // If Gemini rejects a live YouTube fileUri (private/age-gated/region-locked), fall back cleanly to text-only
+    if (!res.ok && usedMedia) {
+      usedMedia = false
+      const fallback = await callGemini([{ text: userPrompt }], 45000)
+      res = fallback.res
+      data = fallback.data
+    }
+
     if (!res.ok) {
       const msg = data?.error?.message || `Gemini API error (${res.status})`
       throw new Error(msg)
@@ -93,15 +144,17 @@ const generateStructuredJson = async ({ systemPrompt, userPrompt, jsonSchema, sc
       provider,
       model,
       schemaName,
+      category: usedMedia ? 'vision' : 'text',
       inputTokens: usage.promptTokenCount || Math.ceil((String(systemPrompt).length + String(userPrompt).length) / 4),
       outputTokens: usage.candidatesTokenCount || Math.ceil(String(rawText).length / 4),
       isEstimate: !hasExactTokens,
-      meta: { schemaName }
+      meta: { schemaName, multimodalVideo: usedMedia }
     })
     return {
       data: JSON.parse(rawText),
       provider,
-      model
+      model,
+      multimodalUsed: usedMedia
     }
   }
 
@@ -158,4 +211,4 @@ const generateStructuredJson = async ({ systemPrompt, userPrompt, jsonSchema, sc
   }
 }
 
-module.exports = { generateStructuredJson, resolveProvider }
+module.exports = { generateStructuredJson, resolveProvider, toCanonicalYouTubeFileUri }

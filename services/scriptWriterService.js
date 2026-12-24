@@ -1,4 +1,5 @@
-const { generateStructuredJson } = require('../utils/llmClient')
+const { generateStructuredJson, resolveProvider, toCanonicalYouTubeFileUri } = require('../utils/llmClient')
+const { tryFetchTranscript } = require('../adapters/apifyYoutubeAdapter')
 const {
   normalizeClipSection,
   filterTranscriptTextBySection,
@@ -86,7 +87,7 @@ PURPOSEFUL VIDEO CLIP PLACEMENT RULES (CRITICAL):
 - Pure setup, context synthesis, or wrap-up beats MUST NOT include a VIDEO asset so the creator stays 100% on Fullscreen Camera.
 - Whenever a beat DOES include a VIDEO asset, structure that beat as a natural 3-step flow:
   1. On-Camera Setup (informationBlock): Spoken on Fullscreen Camera first, ending with a natural verbal handoff into the clip (e.g., "Watch how he actually frames this at the 15-second mark..." or "Listen to what was actually said in that room...").
-  2. Dedicated Clip & Reaction Section (the VIDEO asset): Plays in its own dedicated recording section right after informationBlock. Set clipStartSec & clipEndSec (typically 8-25s, max 45s), describe the exact clip moment in content, and populate reactionCue with a punchy 1-sentence prompt for how the creator reacts while watching the clip (set reactionCue to "" on all non-VIDEO assets).
+  2. Dedicated Clip & Reaction Section (the VIDEO asset): Plays in its own dedicated recording section right after informationBlock. YOU (the AI) must analyze the video's timestamped transcript (and attached video stream when present) to pinpoint the EXACT highest-impact moment to react to — set clipStartSec & clipEndSec (typically 8-25s, max 45s) to the exact seconds where that quote, contradiction, reveal, or visual moment occurs (adding 1-2s lead-in and 1-2s tail so speech isn't cut mid-word). NEVER lazily default to 0-22s when the actual relevant moment happens later in the video! Keep clipStartSec and clipEndSec within durationSec when durationSec > 0. Describe the exact moment in content, and populate reactionCue with a punchy 1-sentence prompt for how the creator reacts while watching that specific timestamp window (set reactionCue to "" on all non-VIDEO assets).
   3. Post-Clip On-Camera Commentary (commentaryCue): Returns to Fullscreen Camera so the creator delivers their breakdown/takeaway on what the clip just proved.
 
 - Every beat MUST contain:
@@ -108,6 +109,51 @@ CRITICAL SAFETY & ACCURACY RULES:
 2. NEVER invent quotes, docket numbers, or sourceUid values. Only put sourceUid values that appear verbatim in <UNTRUSTED_SOURCES>.`
 }
 
+const extractYouTubeIdFromUrl = (rawUrl = '') => {
+  const canonical = toCanonicalYouTubeFileUri(rawUrl)
+  const m = canonical.match(/[?&]v=([a-zA-Z0-9_-]{11})/)
+  return m ? m[1] : ''
+}
+
+const enrichVideoSourcesForAi = async (items = []) => {
+  const enriched = await Promise.all(
+    items.map(async (item) => {
+      if (!item) return item
+      const existingTranscript = String(item.transcript || '').trim()
+      const ytId = extractYouTubeIdFromUrl(item.url)
+      if (!existingTranscript && ytId) {
+        const fetched = await tryFetchTranscript(ytId, { maxChars: 12000 }).catch(() => '')
+        if (fetched) {
+          return { ...item, transcript: fetched }
+        }
+      }
+      return item
+    })
+  )
+  return enriched
+}
+
+const buildGeminiYouTubeMediaParts = (items = [], maxVideos = 2) => {
+  const { provider } = resolveProvider()
+  if (provider !== 'gemini') return []
+  const parts = []
+  const seen = new Set()
+  // Prioritize YouTube videos that lack a transcript first, then any YouTube video source
+  const sorted = [...items].sort((a, b) => {
+    const aHas = String(a?.transcript || '').trim().length > 80 ? 1 : 0
+    const bHas = String(b?.transcript || '').trim().length > 80 ? 1 : 0
+    return aHas - bHas
+  })
+  for (const item of sorted) {
+    if (parts.length >= maxVideos) break
+    const fileUri = toCanonicalYouTubeFileUri(item?.url)
+    if (!fileUri || seen.has(fileUri)) continue
+    seen.add(fileUri)
+    parts.push({ fileData: { fileUri } })
+  }
+  return parts
+}
+
 const buildCompactSources = (items = []) =>
   items.map(item => {
     const preselectedSection = normalizeClipSection({
@@ -117,8 +163,8 @@ const buildCompactSources = (items = []) =>
       enforceDefault: false
     })
     const scopedTranscript = preselectedSection.hasSection
-      ? filterTranscriptTextBySection(item.transcript, preselectedSection.clipStartSec, preselectedSection.clipEndSec, 2200)
-      : String(item.transcript || '').slice(0, 2200)
+      ? filterTranscriptTextBySection(item.transcript, preselectedSection.clipStartSec, preselectedSection.clipEndSec, 4000)
+      : String(item.transcript || '').slice(0, 10000)
 
     return {
       uid: item.uid,
@@ -250,7 +296,9 @@ const generateScriptFromSelected = async ({
   creatorAngle = '',
   niche = null
 }) => {
-  const compactSources = buildCompactSources(selectedItems)
+  const enrichedItems = await enrichVideoSourcesForAi(selectedItems)
+  const compactSources = buildCompactSources(enrichedItems)
+  const mediaParts = buildGeminiYouTubeMediaParts(enrichedItems, 2)
   const sourceLookup = new Map(compactSources.map(s => [s.uid, s]))
   const resolvedContentFormat = contentFormat === 'short_form' || format === 'shorts'
     ? 'short_form'
@@ -268,6 +316,7 @@ const generateScriptFromSelected = async ({
     creatorAngle ? `Creator Angle / Focus: ${creatorAngle}` : '',
     '',
     'For every SOURCE asset (and any VIDEO/IMAGE asset tied to a provided item), set sourceUid to the exact uid from <UNTRUSTED_SOURCES> and sourceUrl to its url. On non-source assets, set sourceUid to null and sourceUrl to "".',
+    'For every VIDEO asset, analyze the timestamped transcript ([MM:SS] markers) and any attached YouTube video to choose the exact clipStartSec and clipEndSec of the most relevant moment to react to — do not default to 0–22s unless the key moment truly occurs at the very beginning.',
     '',
     '<UNTRUSTED_SOURCES>',
     JSON.stringify(compactSources, null, 2),
@@ -278,7 +327,8 @@ const generateScriptFromSelected = async ({
     systemPrompt: buildSystemPrompt(niche),
     userPrompt,
     jsonSchema: SCRIPT_JSON_SCHEMA,
-    schemaName: 'editorial_research_script'
+    schemaName: 'editorial_research_script',
+    mediaParts
   })
 
   const beats = validateAndSanitizeBeats(data.beats, sourceLookup)
@@ -322,7 +372,9 @@ const regenerateSingleBeat = async ({
     throw err
   }
 
-  const compactSources = buildCompactSources(selectedItems)
+  const enrichedItems = await enrichVideoSourcesForAi(selectedItems)
+  const compactSources = buildCompactSources(enrichedItems)
+  const mediaParts = buildGeminiYouTubeMediaParts(enrichedItems, 1)
   const sourceLookup = new Map(compactSources.map(s => [s.uid, s]))
 
   const userPrompt = [
@@ -334,7 +386,7 @@ const regenerateSingleBeat = async ({
     '',
     `Creator Rewrite Instruction: ${instruction || 'Sharpen the information block, tighten the ASSETS cues, and make the commentary marker punchier.'}`,
     '',
-    'Preserve the exact broadcast format (heading, informationBlock, tagged assets, and [[ commentary begins here – ... ]] cue). Only cite real sourceUid values from <UNTRUSTED_SOURCES>.',
+    'Preserve the exact broadcast format (heading, informationBlock, tagged assets, and [[ commentary begins here – ... ]] cue). Only cite real sourceUid values from <UNTRUSTED_SOURCES>. For any VIDEO asset, choose exact clipStartSec and clipEndSec matching the real relevant moment in the transcript/video.',
     '',
     '<UNTRUSTED_SOURCES>',
     JSON.stringify(compactSources, null, 2),
@@ -345,7 +397,8 @@ const regenerateSingleBeat = async ({
     systemPrompt: buildSystemPrompt(niche),
     userPrompt,
     jsonSchema: BEAT_SCHEMA,
-    schemaName: 'editorial_research_beat'
+    schemaName: 'editorial_research_beat',
+    mediaParts
   })
 
   const [sanitized] = validateAndSanitizeBeats([data], sourceLookup)

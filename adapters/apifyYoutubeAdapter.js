@@ -41,7 +41,7 @@ const extractVideoId = (raw = {}) => {
   return youtuBeMatch ? youtuBeMatch[1] : ''
 }
 
-const tryFetchTranscript = async (videoId) => {
+const tryFetchTranscript = async (videoId, { maxChars = 12000 } = {}) => {
   if (!videoId) return ''
   try {
     const mod = await import('youtube-transcript-plus')
@@ -49,10 +49,10 @@ const tryFetchTranscript = async (videoId) => {
     if (typeof fetchTranscript !== 'function') return ''
     const segments = await Promise.race([
       fetchTranscript(videoId),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('transcript timeout')), 3500))
+      new Promise((_, reject) => setTimeout(() => reject(new Error('transcript timeout')), 4500))
     ])
     if (!Array.isArray(segments) || segments.length === 0) return ''
-    return formatTranscriptSegmentsWithTimestamps(segments, { maxChars: 4200 })
+    return formatTranscriptSegmentsWithTimestamps(segments, { maxChars })
   } catch {
     return ''
   }
