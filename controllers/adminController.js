@@ -1,3 +1,4 @@
+const crypto = require('crypto')
 const mongoose = require('mongoose')
 const User = require('../models/userModel')
 const NicheProfile = require('../models/nicheProfileModel')
@@ -16,6 +17,66 @@ const { FEATURE_LABELS, getUsageSummary } = require('../services/usageTrackerSer
 const { isApifyConfigured, getActorId, resolveApifyTokenInfo } = require('../utils/apifyClient')
 const { resolveProvider } = require('../utils/llmClient')
 const { getMediaToolsStatus } = require('../adapters/mediaDownloader')
+const { signAuthToken } = require('../utils/authToken')
+
+const getAdminPanelCredentials = () => ({
+  username: String(process.env.ADMIN_PANEL_USERNAME || 'admin').trim().toLowerCase(),
+  password: String(process.env.ADMIN_PANEL_PASSWORD || '9642')
+})
+
+const safeEqual = (a, b) => {
+  const hashA = crypto.createHash('sha256').update(String(a)).digest()
+  const hashB = crypto.createHash('sha256').update(String(b)).digest()
+  return crypto.timingSafeEqual(hashA, hashB)
+}
+
+const adminLogin = async (req, res) => {
+  const { username = 'admin', password = '' } = req.body || {}
+  const expected = getAdminPanelCredentials()
+  const normalizedUsername = String(username || 'admin').trim().toLowerCase()
+  const providedPassword = String(password || '')
+
+  if (!providedPassword) {
+    return res.status(400).json({ message: 'Password is required.' })
+  }
+
+  if (normalizedUsername !== expected.username || !safeEqual(providedPassword, expected.password)) {
+    return res.status(401).json({ message: 'Invalid admin password.' })
+  }
+
+  const adminUser = {
+    id: 'admin-panel',
+    name: 'Admin',
+    username: expected.username,
+    role: 'admin',
+    email: 'admin@socialai.local',
+    authProvider: 'admin-panel',
+    planId: 'pro'
+  }
+
+  const token = signAuthToken(adminUser)
+  return res.json({
+    authenticated: true,
+    token,
+    admin: {
+      username: adminUser.username,
+      name: adminUser.name,
+      role: adminUser.role
+    }
+  })
+}
+
+const getAdminSession = async (req, res) => {
+  const expected = getAdminPanelCredentials()
+  return res.json({
+    authenticated: true,
+    admin: {
+      username: req.adminUser?.username || expected.username,
+      name: req.adminUser?.name || 'Admin',
+      role: 'admin'
+    }
+  })
+}
 
 const getStartOfCurrentUtcMonth = (date = new Date()) =>
   new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1, 0, 0, 0))
@@ -755,6 +816,8 @@ const listAdminUsageEvents = async (req, res) => {
 }
 
 module.exports = {
+  adminLogin,
+  getAdminSession,
   getAdminOverview,
   getAdminAccountDetail,
   updateAdminAccount,
