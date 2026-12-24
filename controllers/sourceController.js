@@ -1,7 +1,7 @@
 const TrackedSource = require('../models/trackedSourceModel')
 const SourceFeedSnapshot = require('../models/sourceFeedSnapshotModel')
 const { upsertDefaultSources } = require('../seeds/seedSources')
-const { invalidateHeadlineCache } = require('../services/headlineFeedService')
+const { invalidateHeadlineCache, removeSourceFromHeadlineCache } = require('../services/headlineFeedService')
 const {
   getSourceFeed,
   crawlSourceFeed,
@@ -455,7 +455,7 @@ const deleteSource = async (req, res) => {
   const deleted = await TrackedSource.findOneAndDelete({ _id: id, userId })
   if (!deleted) return res.status(404).json({ message: 'Source not found' })
   await SourceFeedSnapshot.deleteMany({ sourceId: deleted._id }).catch(() => {})
-  if (deleted.nicheId) invalidateHeadlineCache(deleted.nicheId)
+  if (deleted.nicheId) await removeSourceFromHeadlineCache(deleted.nicheId, deleted)
   return res.json({ deleted: true, id, nicheId: deleted.nicheId || null })
 }
 

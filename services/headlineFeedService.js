@@ -25,11 +25,20 @@ const NEWS_CACHE_TTL_MS = 15 * 60 * 1000
 const SOCIAL_CACHE_TTL_MS = 45 * 60 * 1000
 const SOCIAL_ADAPTER_TIMEOUT_MS = 38000
 const SOCIAL_PLATFORMS = ['youtube', 'x', 'tiktok', 'instagram', 'facebook']
+const SAVED_BUCKET = 'saved'
 
 const newsCacheByKey = new Map()
 const socialCacheByKey = new Map()
 const inflightNewsByKey = new Map()
 const inflightSocialByKey = new Map()
+let ttlIndexDropAttempted = false
+
+const ensureNoTtlIndex = () => {
+  if (ttlIndexDropAttempted) return
+  if (!TrendingFeedCache?.db || TrendingFeedCache.db.readyState !== 1) return
+  ttlIndexDropAttempted = true
+  TrendingFeedCache.collection.dropIndex('expiresAt_1').catch(() => {})
+}
 
 const withTimeout = (promise, ms, label) =>
   Promise.race([
@@ -151,7 +160,7 @@ const PURE_HIPHOP_DOMAINS = new Set([
 const CONFLICT_QUERY_TERMS = '(beef OR diss OR feud OR slams OR lawsuit OR arrested OR backlash OR controversy)'
 const COMPACT_TREND_TERMS = '(trend OR study OR launch OR advice OR viral OR new)'
 
-const invalidateHeadlineCache = (nicheId) => {
+const invalidateHeadlineCache = (nicheId, { purgeSaved = false } = {}) => {
   if (!nicheId) return
   const prefix = `${String(nicheId)}:`
   for (const key of newsCacheByKey.keys()) {
@@ -160,8 +169,43 @@ const invalidateHeadlineCache = (nicheId) => {
   for (const key of socialCacheByKey.keys()) {
     if (key.startsWith(prefix)) socialCacheByKey.delete(key)
   }
-  if (TrendingFeedCache?.db?.readyState === 1) {
+  if (purgeSaved && TrendingFeedCache?.db?.readyState === 1) {
     TrendingFeedCache.deleteMany({ nicheId }).catch(() => {})
+  }
+}
+
+const doesCachedItemMatchSource = (item, source) => {
+  if (!item || !source) return false
+  if (item.sourceId && source._id && String(item.sourceId) === String(source._id)) return true
+  const srcName = String(source.name || '').trim().toLowerCase()
+  const itemSrcName = String(item.sourceName || '').trim().toLowerCase()
+  if (srcName && itemSrcName && srcName === itemSrcName) return true
+  const itemHandle = String(item.authorHandle || '').replace(/^@+/, '').trim().toLowerCase()
+  if (itemHandle && source.handles) {
+    for (const key of ['youtube', 'x', 'tiktok', 'instagram', 'facebook']) {
+      const h = String(source.handles[key] || '').replace(/^@+/, '').trim().toLowerCase()
+      if (h && h === itemHandle) return true
+    }
+  }
+  return false
+}
+
+const removeSourceFromHeadlineCache = async (nicheId, source) => {
+  if (!nicheId) return
+  invalidateHeadlineCache(nicheId, { purgeSaved: false })
+  if (!source || !TrendingFeedCache?.db || TrendingFeedCache.db.readyState !== 1) return
+  try {
+    const docs = await TrendingFeedCache.find({ nicheId })
+    for (const doc of docs) {
+      const before = Array.isArray(doc.items) ? doc.items : []
+      const filtered = before.filter(item => !doesCachedItemMatchSource(item, source))
+      if (filtered.length !== before.length) {
+        doc.items = filtered
+        await doc.save()
+      }
+    }
+  } catch {
+    // Non-blocking cache prune
   }
 }
 
@@ -375,7 +419,10 @@ const fetchLastKnownNonEmptySocialCache = async (niche) => {
     })
       .sort({ fetchedAt: -1 })
       .lean()
-    if (direct?.items?.length) return direct.items
+    if (direct?.items?.length) {
+      const socialOnly = direct.items.filter(i => (i.platform && i.platform !== 'news') || i.sourceType === 'social')
+      if (socialOnly.length > 0) return socialOnly
+    }
 
     // Also check if user re-created a niche with the exact same name
     if (niche.name) {
@@ -394,13 +441,76 @@ const fetchLastKnownNonEmptySocialCache = async (niche) => {
         })
           .sort({ fetchedAt: -1 })
           .lean()
-        if (sibCache?.items?.length) return sibCache.items
+        if (sibCache?.items?.length) {
+          return sibCache.items.filter(i => (i.platform && i.platform !== 'news') || i.sourceType === 'social')
+        }
       }
     }
     return []
   } catch {
     return []
   }
+}
+
+const loadSavedTrendingSnapshot = async (nicheId) => {
+  if (!nicheId || !TrendingFeedCache?.db || TrendingFeedCache.db.readyState !== 1) return null
+  try {
+    const savedDoc = await TrendingFeedCache.findOne({
+      nicheId,
+      bucket: SAVED_BUCKET
+    }).lean()
+    if (savedDoc) return savedDoc
+
+    // Backwards-compatible fallback to any legacy bucket snapshot ('week' / 'extended' / 'day')
+    const legacyDoc = await TrendingFeedCache.findOne({
+      nicheId,
+      'items.0': { $exists: true }
+    })
+      .sort({ fetchedAt: -1 })
+      .lean()
+    return legacyDoc || null
+  } catch {
+    return null
+  }
+}
+
+const deduplicateForStorage = (items = [], maxItems = 180) => {
+  const seenUrls = new Set()
+  const seenTitles = new Set()
+  const result = []
+  for (const item of items) {
+    if (!item || !item.title || !item.url) continue
+    const cleanUrl = String(item.url || '').split('?')[0].toLowerCase()
+    const titleKey = normalizeTitleKey(item.title)
+    if (seenUrls.has(cleanUrl) || (titleKey && seenTitles.has(titleKey))) continue
+    seenUrls.add(cleanUrl)
+    if (titleKey) seenTitles.add(titleKey)
+    result.push({
+      id: item.id || makeId(item.url || item.title),
+      title: String(item.title || '').slice(0, 220),
+      suggestedTopic: String(item.suggestedTopic || item.title || '').slice(0, 180),
+      snippet: String(item.snippet || '').slice(0, 260),
+      sourceId: item.sourceId ? String(item.sourceId) : '',
+      sourceName: String(item.sourceName || '').slice(0, 120),
+      authorHandle: String(item.authorHandle || '').slice(0, 100),
+      category: String(item.category || 'culture'),
+      platform: item.platform || 'news',
+      sourceType: item.sourceType || (item.platform === 'news' ? 'news' : 'social'),
+      url: String(item.url || ''),
+      thumbnailUrl: String(item.thumbnailUrl || ''),
+      publishedAt: safeDate(item.publishedAt),
+      mediaType: item.mediaType || 'article',
+      metrics: {
+        views: Number(item.metrics?.views || 0),
+        likes: Number(item.metrics?.likes || 0),
+        comments: Number(item.metrics?.comments || 0),
+        reposts: Number(item.metrics?.reposts || 0)
+      },
+      outlierRatio: Number(item.outlierRatio || 0)
+    })
+    if (result.length >= maxItems) break
+  }
+  return result
 }
 
 const isQuotaErrorText = (errText = '') =>
@@ -646,7 +756,7 @@ const getSocialPool = async ({
       sourcesChecked: activeSources.length,
       apifyConfigured: apifyReady,
       quotaExceeded: billingCapExceeded,
-      shouldRefreshLive: includeSocial === 'cached' && apifyReady && !billingCapExceeded,
+      shouldRefreshLive: false,
       fromCache: true,
       fetchedAt: mergedFallback.length > 0 ? new Date().toISOString() : null
     }
@@ -752,22 +862,6 @@ const getSocialPool = async ({
         data: payload,
         expiresAt: effectiveExpiresAt.getTime()
       })
-
-      if (apifyReturnedAny && TrendingFeedCache?.db?.readyState === 1) {
-        TrendingFeedCache.findOneAndUpdate(
-          { nicheId: niche._id, bucket },
-          {
-            $set: {
-              items: mergedItems.slice(0, 120),
-              platforms,
-              sourcesChecked: socialSourcesCount,
-              fetchedAt,
-              expiresAt: effectiveExpiresAt
-            }
-          },
-          { upsert: true }
-        ).catch(() => {})
-      }
     }
 
     return {
@@ -902,9 +996,11 @@ const getSuggestedHeadlines = async ({
   forceRefresh = false,
   limit = 36,
   timeWindowHours = 168,
-  includeSocial = 'live'
+  includeSocial = 'cached'
 } = {}) => {
+  ensureNoTtlIndex()
   const normalizedHours = normalizeTimeWindowHours(timeWindowHours)
+  const apifyReady = isApifyConfigured()
 
   if (!nicheId) {
     return {
@@ -912,19 +1008,23 @@ const getSuggestedHeadlines = async ({
       nicheName: '',
       timeWindowHours: normalizedHours,
       headlines: [],
+      totalSavedItems: 0,
+      hasSavedSnapshot: false,
+      lastRefreshedAt: null,
+      savedTimeWindowHours: null,
       countsByPlatform: {},
       sourcesChecked: 0,
       socialStatus: {
-        apifyConfigured: isApifyConfigured(),
-        socialConfigured: isApifyConfigured(),
+        apifyConfigured: apifyReady,
+        socialConfigured: apifyReady,
         quotaExceeded: false,
         shouldRefreshLive: false,
         fromCache: true,
         fetchedAt: null,
         platforms: []
       },
-      fetchedAt: new Date().toISOString(),
-      fromCache: false
+      fetchedAt: null,
+      fromCache: true
     }
   }
 
@@ -935,48 +1035,143 @@ const getSuggestedHeadlines = async ({
       nicheName: '',
       timeWindowHours: normalizedHours,
       headlines: [],
+      totalSavedItems: 0,
+      hasSavedSnapshot: false,
+      lastRefreshedAt: null,
+      savedTimeWindowHours: null,
       countsByPlatform: {},
       sourcesChecked: 0,
       socialStatus: {
-        apifyConfigured: isApifyConfigured(),
-        socialConfigured: isApifyConfigured(),
+        apifyConfigured: apifyReady,
+        socialConfigured: apifyReady,
         quotaExceeded: false,
         shouldRefreshLive: false,
         fromCache: true,
         fetchedAt: null,
         platforms: []
       },
-      fetchedAt: new Date().toISOString(),
-      fromCache: false
+      fetchedAt: null,
+      fromCache: true
     }
   }
 
-  let activeSources = niche.userId
-    ? await TrackedSource.find({ userId: niche.userId, nicheId: niche._id, isActive: true }).lean()
+  let allNicheSources = niche.userId
+    ? await TrackedSource.find({ userId: niche.userId, nicheId: niche._id }).lean()
     : []
-  if (activeSources.length === 0) {
-    activeSources = await TrackedSource.find({ nicheId: niche._id, isActive: true }).lean()
+  if (allNicheSources.length === 0) {
+    allNicheSources = await TrackedSource.find({ nicheId: niche._id }).lean()
+  }
+  const activeSources = allNicheSources.filter(s => s.isActive !== false)
+  const inactiveSourceIds = new Set(
+    allNicheSources.filter(s => s.isActive === false).map(s => String(s._id))
+  )
+
+  let combinedRaw = []
+  let sourcesChecked = 0
+  let fetchedAtIso = null
+  let hasSavedSnapshot = false
+  let savedTimeWindowHours = null
+  let socialStatus = {
+    apifyConfigured: apifyReady,
+    socialConfigured: apifyReady,
+    quotaExceeded: false,
+    shouldRefreshLive: false,
+    fromCache: true,
+    fetchedAt: null,
+    platforms: []
   }
 
-  const [newsPool, socialPool] = await Promise.all([
-    getNewsPool({
-      niche,
-      activeSources,
-      timeWindowHours: normalizedHours,
-      forceRefresh
-    }),
-    getSocialPool({
-      niche,
-      activeSources,
-      timeWindowHours: normalizedHours,
-      forceRefresh,
-      includeSocial
-    })
-  ])
+  // Passive read (default): NEVER trigger Apify, RSS, Google News, or YouTube scrapes automatically.
+  // Always serve the last persisted snapshot until the user explicitly chooses to refresh.
+  if (!forceRefresh) {
+    const savedDoc = await loadSavedTrendingSnapshot(niche._id)
+    if (savedDoc) {
+      hasSavedSnapshot = true
+      savedTimeWindowHours = savedDoc.timeWindowHours ?? null
+      fetchedAtIso = savedDoc.fetchedAt ? new Date(savedDoc.fetchedAt).toISOString() : null
+      sourcesChecked = Number(savedDoc.sourcesChecked || 0)
+      combinedRaw = (Array.isArray(savedDoc.items) ? savedDoc.items : [])
+        .filter(item => item && item.title && item.url)
+        .filter(item => !item.sourceId || !inactiveSourceIds.has(String(item.sourceId)))
+      socialStatus = {
+        apifyConfigured: apifyReady,
+        socialConfigured: apifyReady,
+        quotaExceeded: Boolean(savedDoc.quotaExceeded),
+        shouldRefreshLive: false,
+        fromCache: true,
+        fetchedAt: fetchedAtIso,
+        platforms: Array.isArray(savedDoc.platforms) ? savedDoc.platforms : []
+      }
+    }
+  } else {
+    // Explicit user-initiated refresh: fetch fresh News/RSS + Social (Apify / free YouTube) and persist permanently.
+    const effectiveIncludeSocial = includeSocial === 'none' ? 'none' : 'live'
+    const [newsPool, socialPool] = await Promise.all([
+      getNewsPool({
+        niche,
+        activeSources,
+        timeWindowHours: normalizedHours,
+        forceRefresh: true
+      }),
+      getSocialPool({
+        niche,
+        activeSources,
+        timeWindowHours: normalizedHours,
+        forceRefresh: true,
+        includeSocial: effectiveIncludeSocial
+      })
+    ])
 
-  const combinedRaw = [...newsPool.items, ...socialPool.items]
-    .filter(item => item && item.title && item.url)
+    combinedRaw = [...newsPool.items, ...socialPool.items]
+      .filter(item => item && item.title && item.url)
 
+    sourcesChecked = newsPool.sourcesChecked + socialPool.sourcesChecked
+    const now = new Date()
+    fetchedAtIso = now.toISOString()
+    savedTimeWindowHours = normalizedHours
+    socialStatus = {
+      apifyConfigured: socialPool.apifyConfigured,
+      socialConfigured: Boolean(socialPool.apifyConfigured),
+      quotaExceeded: Boolean(socialPool.quotaExceeded),
+      shouldRefreshLive: false,
+      fromCache: false,
+      fetchedAt: fetchedAtIso,
+      platforms: socialPool.platforms || []
+    }
+
+    const itemsToPersist = deduplicateForStorage(combinedRaw, 180)
+    if (itemsToPersist.length > 0 && TrendingFeedCache?.db?.readyState === 1) {
+      hasSavedSnapshot = true
+      await TrendingFeedCache.findOneAndUpdate(
+        { nicheId: niche._id, bucket: SAVED_BUCKET },
+        {
+          $set: {
+            items: itemsToPersist,
+            platforms: socialPool.platforms || [],
+            sourcesChecked,
+            timeWindowHours: normalizedHours,
+            quotaExceeded: Boolean(socialPool.quotaExceeded),
+            fetchedAt: now
+          },
+          $unset: { expiresAt: '' }
+        },
+        { upsert: true }
+      ).catch(() => {})
+    } else {
+      // If upstream returned 0 items (e.g., transient error), fall back to previously saved snapshot without wiping it
+      const existingSaved = await loadSavedTrendingSnapshot(niche._id)
+      if (existingSaved && Array.isArray(existingSaved.items) && existingSaved.items.length > 0) {
+        hasSavedSnapshot = true
+        savedTimeWindowHours = existingSaved.timeWindowHours ?? null
+        fetchedAtIso = existingSaved.fetchedAt ? new Date(existingSaved.fetchedAt).toISOString() : fetchedAtIso
+        combinedRaw = existingSaved.items
+          .filter(item => item && item.title && item.url)
+          .filter(item => !item.sourceId || !inactiveSourceIds.has(String(item.sourceId)))
+      }
+    }
+  }
+
+  const totalSavedItems = combinedRaw.length
   const cutoffMs = normalizedHours > 0 ? Date.now() - normalizedHours * 60 * 60 * 1000 : 0
   const timeFiltered = cutoffMs > 0
     ? combinedRaw.filter(item => {
@@ -1021,20 +1216,16 @@ const getSuggestedHeadlines = async ({
     nicheName: niche.name,
     timeWindowHours: normalizedHours,
     headlines: curated,
+    totalSavedItems,
+    hasSavedSnapshot,
+    lastRefreshedAt: fetchedAtIso,
+    savedTimeWindowHours,
     countsByPlatform,
-    sourcesChecked: newsPool.sourcesChecked + socialPool.sourcesChecked,
-    socialStatus: {
-      apifyConfigured: socialPool.apifyConfigured,
-      socialConfigured: Boolean(socialPool.apifyConfigured),
-      quotaExceeded: Boolean(socialPool.quotaExceeded),
-      shouldRefreshLive: Boolean(socialPool.shouldRefreshLive),
-      fromCache: socialPool.fromCache,
-      fetchedAt: socialPool.fetchedAt,
-      platforms: socialPool.platforms
-    },
-    fetchedAt: new Date().toISOString(),
-    fromCache: Boolean(newsPool.fromCache && socialPool.fromCache)
+    sourcesChecked,
+    socialStatus,
+    fetchedAt: fetchedAtIso,
+    fromCache: !forceRefresh
   }
 }
 
-module.exports = { getSuggestedHeadlines, invalidateHeadlineCache }
+module.exports = { getSuggestedHeadlines, invalidateHeadlineCache, removeSourceFromHeadlineCache }

@@ -190,6 +190,7 @@ const deleteNiche = async (req, res) => {
   }
 
   await TrackedSource.deleteMany({ nicheId: niche._id, userId: niche.userId || req.session?.user?.id || null })
+  invalidateHeadlineCache(niche._id, { purgeSaved: true })
   await NicheProfile.findByIdAndDelete(niche._id)
   return res.json({ deleted: true, id: req.params.id })
 }

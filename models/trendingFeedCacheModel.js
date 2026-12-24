@@ -53,17 +53,17 @@ const trendingFeedCacheSchema = new mongoose.Schema({
   },
   bucket: {
     type: String,
-    enum: ['day', 'week', 'extended'],
-    default: 'week'
+    enum: ['saved', 'day', 'week', 'extended'],
+    default: 'saved'
   },
   items: { type: [cachedTrendingItemSchema], default: [] },
   platforms: { type: [platformRunStatusSchema], default: [] },
   sourcesChecked: { type: Number, default: 0 },
-  fetchedAt: { type: Date, default: Date.now },
-  expiresAt: { type: Date, required: true }
+  timeWindowHours: { type: Number, default: 168 },
+  quotaExceeded: { type: Boolean, default: false },
+  fetchedAt: { type: Date, default: Date.now }
 }, { timestamps: true })
 
 trendingFeedCacheSchema.index({ nicheId: 1, bucket: 1 }, { unique: true })
-trendingFeedCacheSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 })
 
 module.exports = mongoose.model('TrendingFeedCache', trendingFeedCacheSchema)

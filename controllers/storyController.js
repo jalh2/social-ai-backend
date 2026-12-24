@@ -66,6 +66,7 @@ const researchTopic = async (req, res) => {
 
   if (!forceRefresh) {
     const cached = await StoryProject.findOne({
+      userId: req.session.user.id,
       cacheKey,
       cacheExpiresAt: { $gt: new Date() }
     }).sort({ createdAt: -1 })
@@ -309,10 +310,12 @@ const listHeadlines = async (req, res) => {
   const timeWindowHours = (rawWindow === '0' || rawWindow === 0)
     ? 0
     : (rawWindow !== undefined && rawWindow !== '' ? Number(rawWindow) : 168)
-  const rawSocial = String(req.query.includeSocial || 'live').toLowerCase()
-  const includeSocial = rawSocial === 'false' || rawSocial === 'none'
-    ? 'none'
-    : (rawSocial === 'cached' ? 'cached' : 'live')
+  const rawSocial = String(req.query.includeSocial || (forceRefresh ? 'live' : 'cached')).toLowerCase()
+  const includeSocial = !forceRefresh
+    ? 'cached'
+    : (rawSocial === 'false' || rawSocial === 'none'
+        ? 'none'
+        : (rawSocial === 'cached' ? 'cached' : 'live'))
 
   const data = await getSuggestedHeadlines({
     nicheId,
